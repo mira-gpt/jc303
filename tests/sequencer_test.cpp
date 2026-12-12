@@ -21,7 +21,7 @@ static int failures = 0;
 static constexpr int kStep = 6000;
 static constexpr int kTick = 250;
 
-struct Ev { bool on; int note; int vel; long at; bool mute = false; bool hammer = false; bool reverse = false; double gate = 0.0; };
+struct Ev { bool on; int note; int vel; long at; bool mute = false; bool hammer = false; bool reverse = false; double gate = 0.0; PatternText303::Voice voice {}; };
 
 // Runs a sequencer and records the note events it emits.
 struct Rig
@@ -34,7 +34,7 @@ struct Rig
     Rig()
     {
         seq.onNoteEvent = [this] (const Acid303Event& e)
-        { evs.push_back ({ e.type == Acid303EventType::NoteOn, e.note, e.velocity, pos + e.sampleOffset, e.mute, e.hammer, e.reverse, e.gateSamples }); };
+        { evs.push_back ({ e.type == Acid303EventType::NoteOn, e.note, e.velocity, pos + e.sampleOffset, e.mute, e.hammer, e.reverse, e.gateSamples, e.voice }); };
         seq.onAllNotesOff = [this] { ++allNotesOffCalls; };
         seq.prepare (48000.0, 960.0);
         seq.setTempo (120.0f);
@@ -74,6 +74,68 @@ struct Rig
     }
 };
 
+static void testTextPattern()
+{
+    Rig r;
+    r.step (0, 40, true, true);
+    r.seq.setTrackLength (4);
+    CHECK (r.seq.loadTextPattern ("C#4000-0000-0000-0000"));
+    CHECK (r.seq.getTrackLength() == 16);
+    CHECK (r.seq.stepOn (0) && r.seq.getRawNote (0) == 73);
+    CHECK (! r.seq.accentOn (0) && ! r.seq.slideOn (0));
+    for (int step = 1; step < 16; ++step)
+        CHECK (! r.seq.stepOn (step));
+    CHECK (! r.seq.loadTextPattern ("C#4!!"));
+    CHECK (! r.seq.loadTextPattern ("C#4000-0000-0000-000B9"));
+    CHECK (! r.seq.loadTextPattern ("0000-0000-0000-0000-0"));
+    CHECK (r.seq.getRawNote (0) == 73);
+    CHECK (! r.seq.isRunning());
+    r.seq.start();
+    r.run (16 * kStep * 2);
+    const auto ons = r.ons();
+    CHECK (ons.size() >= 2 && ons[0].note == 73 && ons[1].at - ons[0].at == 16 * kStep);
+    CHECK (r.seq.loadTextPattern ("0000-0000-0000-0000"));
+    CHECK (! r.seq.stepOn (0) && r.seq.isRunning());
+}
+
+static void testTextPatternVoice()
+{
+    using PatternText303::Drive;
+    using PatternText303::Waveform;
+    const auto spaced = PatternText303::parse ("XC#4~! C C D - 0 0 0 0 - 0 0 0 0 - 0 0 0 0");
+    const auto compact = PatternText303::parse ("XC#4!~CCD");
+    CHECK (spaced && compact);
+    if (! spaced || ! compact)
+        return;
+    for (std::size_t i = 0; i < spaced->size(); ++i)
+    {
+        CHECK ((*spaced)[i].note == (*compact)[i].note);
+        CHECK ((*spaced)[i].voice.waveform == (*compact)[i].voice.waveform);
+        CHECK ((*spaced)[i].voice.drive == (*compact)[i].voice.drive);
+        CHECK ((*spaced)[i].accent == (*compact)[i].accent);
+    }
+
+    Rig r;
+    CHECK (r.seq.loadTextPattern ("XC#4~! C YC - D5 D"));
+    CHECK (! r.seq.stepOn (3)); // hyphen pads the group
+    r.seq.start();
+    r.run (6 * kStep);
+    const auto ons = r.ons();
+    CHECK (ons.size() == 5);
+    if (ons.size() != 5)
+        return;
+    CHECK (ons[0].note == 73 && ons[0].vel == SEQ303_ACCENT_VELOCITY);
+    CHECK (ons[0].voice.waveform == Waveform::Saw && ons[0].voice.drive == Drive::On);
+    CHECK (ons[1].note == 72 && ons[1].vel == SEQ303_NOTE_VELOCITY);
+    CHECK (ons[1].voice.waveform == Waveform::Saw && ons[1].voice.drive == Drive::Off);
+    CHECK (ons[2].note == 72 && ons[2].voice.waveform == Waveform::Square);
+    CHECK (ons[3].at - ons[0].at == 4 * kStep);
+    CHECK (ons[3].note == 86 && ons[4].note == 86);
+    CHECK (ons[4].voice.waveform == Waveform::Square && ons[4].voice.drive == Drive::Off);
+    const auto plain = PatternText303::parse ("C#4");
+    CHECK (plain && (*plain)[0].voice.waveform == Waveform::Panel && (*plain)[0].voice.drive == Drive::Panel);
+}
+
 static void testStepSpacingAndGate()
 {
     Rig r;
@@ -93,6 +155,40 @@ static void testStepSpacingAndGate()
     const long off = r.offAfter (40, ons[0].at);
     CHECK (off == ons[0].at + 12 * kTick);
     CHECK (off < ons[1].at);                         // released before the next note
+}
+
+static void testTextChain()
+{
+    Rig r;
+    AcidSequencer303::TextChain chain {};
+    for (const auto& [index, pattern] : {
+             std::pair { 0, "XC3!" }, std::pair { 1, "YD3~" }, std::pair { 2, "XC3!" } })
+        chain[static_cast<std::size_t> (index)] = *PatternText303::parse (pattern);
+    CHECK (! r.seq.queueTextChain (chain, 0, 120.0f));
+    CHECK (r.seq.queueTextChain (chain, 3, 120.0f));
+    CHECK (! r.seq.isRunning()); // control thread does not start clocking
+    r.run (16 * kStep * 4);
+    const auto ons = r.ons();
+    CHECK (ons.size() >= 4);
+    if (ons.size() < 4)
+        return;
+    CHECK (ons[0].note == 60 && ons[1].note == 62 && ons[2].note == 60 && ons[3].note == 60);
+    for (std::size_t i = 1; i < ons.size(); ++i)
+        CHECK (ons[i].at - ons[i - 1].at == 16 * kStep);
+    CHECK (ons[0].vel == SEQ303_ACCENT_VELOCITY);
+    CHECK (ons[1].voice.waveform == PatternText303::Waveform::Square);
+    CHECK (ons[1].voice.drive == PatternText303::Drive::On);
+
+    CHECK (r.seq.loadTextPattern ("E3"));
+    r.evs.clear();
+    r.run (16 * kStep * 2);
+    for (const auto& event : r.ons())
+        CHECK (event.note == 64);
+    r.seq.stop();
+    CHECK (r.seq.queueTextChain (chain, 3, 125.25f));
+    r.seq.cancelTextChain();
+    r.run (512);
+    CHECK (! r.seq.isRunning());
 }
 
 static void testAccentVelocity()
@@ -552,17 +648,17 @@ static void testHostLoopWrapKeepsSequencerRunning()
     r.seq.processBlock (empty, 512, true, 0.0, 120.0);          // playing, top of the loop
     r.pos += 512;
     CHECK (r.seq.isRunning());
-    CHECK (onsCount() >= 1, "step 0 should have played");
+    CHECK (onsCount() >= 1);                                  // step 0 played
     const size_t onsBefore = onsCount();
 
     r.seq.processBlock (empty, 512, false, 0.0, 120.0, true);   // pause at the loop start = wrap
     r.pos += 512;
-    CHECK (r.seq.isRunning(), "sequencer must survive a loop-wrap transport stop");
+    CHECK (r.seq.isRunning());                                // survive the loop-wrap stop
 
     r.seq.processBlock (empty, 512, true, 0.0, 120.0, true);    // play resumes at the loop point
     r.pos += 512;
     CHECK (r.seq.isRunning());
-    CHECK (onsCount() > onsBefore, "pattern must continue after the wrap");
+    CHECK (onsCount() > onsBefore);                            // continue after the wrap
 }
 
 // A genuine transport stop still stops the sequencer: hostLoopWrap is true only
@@ -581,7 +677,7 @@ static void testHostRealStopStopsSequencer()
 
     r.seq.processBlock (empty, 512, false, 12.0, 120.0);        // a real stop
     r.pos += 512;
-    CHECK (! r.seq.isRunning(), "a real stop must stop the sequencer");
+    CHECK (! r.seq.isRunning());
 }
 
 // JUCE's LV2 wrapper never supplies ppqPosition. Host sync must still play the
@@ -1037,6 +1133,9 @@ static void testFlaggedTiedSectionMirrorsIndicatorInReverse()
 
 int main()
 {
+    testTextPattern();
+    testTextPatternVoice();
+    testTextChain();
     testStepSpacingAndGate();
     testReversePlaybackRunsBackwards();
     testReversePlaybackStartsTiedRunAtFarEnd();

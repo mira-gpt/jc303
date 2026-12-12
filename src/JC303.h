@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include <vector>
 
 #include <clap-juce-extensions/clap-juce-extensions.h>
 
@@ -174,7 +175,8 @@ inline double accentSweepMs (float value) { return linToExp (value, 0.0, 1.0, 15
 class JC303  :  public juce::AudioProcessor,
                 public juce::AudioProcessorValueTreeState::Listener,
                 public clap_juce_extensions::clap_juce_audio_processor_capabilities,
-                private juce::AsyncUpdater
+                private juce::AsyncUpdater,
+                private juce::MultiTimer
 {
 public:
     //==============================================================================
@@ -284,6 +286,7 @@ public:
     // ── Sequencer UI→audio command channel ────────────────────────────────────
     enum class SeqCommand : int { None = 0, Play, Stop, Generate, Clear, GeneratePitches, GenerateRhythm, Undo, Redo };
     void seqCommand (SeqCommand command) { _seqCommand.store (static_cast<int>(command), std::memory_order_release); }
+    bool requestSequencerPlayback (bool play);
 
     // ── Custom tuning (AnaMark .tun), message thread only ─────────────────────
     /** Returns false and leaves the current map in place if the file is invalid. */
@@ -295,6 +298,8 @@ public:
 private:
     void renderMidi  (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages);
     void render303   (juce::AudioBuffer<float>& buffer, int beginSample, int endSample);
+    void setPatternVoice (PatternText303::Voice voice);
+    float patternWaveform() const;
     void setParameter (Open303Parameters index, float value);
     void updateModSlot (int index);   // pushes free matrix slot 0..2 (UI slots 2..4) to the core
     // Re-applies all cheap DSP parameters from the APVTS atomics on the audio thread. Called from
@@ -309,6 +314,31 @@ private:
     void applySeqRewrites();
     void resetSeqOffsets (int mask);
     void handleAsyncUpdate() override;
+    void timerCallback (int timerId) override;
+    void startTimelineInbox (const juce::File& path);
+    void pollTimelineInbox();
+    void sampleMusicEvents();
+    void setRemoteParameter (const juce::String& id, float normalised);
+    using MusicEventRecord = std::array<uint8_t, 68>;
+    struct MusicKnob
+    {
+        juce::RangedAudioParameter* parameter;
+        MusicEventRecord record;
+        int eventBaseline { -1 };
+    };
+    std::vector<MusicKnob> musicKnobs;
+    std::array<MusicEventRecord, 16> musicEvents {};
+    std::array<uint8_t, 67> lastEventPattern {};
+    std::uint64_t musicEventRevision { 0 };
+    juce::Uuid musicEventSession;
+    juce::uint32 lastMusicEventTick { 0 };
+    int lastEventDistortion { -1 };
+    void startScheduledChain (std::string_view packet);
+    int timelineSocket { -1 };
+    std::optional<unsigned int> controlGroup;
+    juce::File timelineSocketPath;
+    juce::File patternInbox, playInbox, volumeInbox;
+    juce::String lastPatternRequest, lastPlayRequest, lastVolumeRequest;
 
     // presets and overdrive models user data management
     void setupDataDirectories();
@@ -331,20 +361,11 @@ private:
     // _sequencer.processBlock(), then flushed into Open303 inside the
     // existing MIDI render loop. 64 slots >> anything a mono 16-step
     // sequencer can produce per audio buffer.
-    struct PendingNote
-    {
-        Acid303EventType type;
-        uint8_t          note;
-        uint8_t          velocity;
-        int              sampleOffset;
-        bool             mute    { false };
-        bool             hammer  { false };
-        bool             reverse { false };
-        double           gateSamples { 0.0 };
-    };
+    using PendingNote = Acid303Event;
     static constexpr int kPendingMax = 64;
     PendingNote  _pendingNotes[kPendingMax];
     int          _pendingCount { 0 };
+    PatternText303::Voice _patternVoice {};
 
     // Tracks host play state across buffers to detect start/stop edges
     bool _wasHostPlaying { false };

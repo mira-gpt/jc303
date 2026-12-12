@@ -41,6 +41,7 @@
 #include <random>
 
 #include "Harmonizer.h"
+#include "PatternText303.h"
 
 // =============================================================================
 // Constants  — exact values from engine_303.h
@@ -83,6 +84,7 @@ struct StepData303
     bool    mute   { false };   // choked note; excludes accent
     bool    hammer { false };   // legato with instant pitch change; excludes slide
     bool    reverse { false };  // note plays time-reversed (swell into the gate end)
+    PatternText303::Voice voice {};
 };
 
 struct NoteStackEntry303
@@ -116,6 +118,7 @@ struct Acid303Event
     bool             hammer  { false };   // legato into this note snaps the pitch instead of gliding
     bool             reverse { false };   // effective: step flag XOR reverse playback
     double           gateSamples { 0.0 }; // gate length in samples (0 = unknown)
+    PatternText303::Voice voice {};
 };
 
 // =============================================================================
@@ -127,6 +130,8 @@ public:
     // ── Sync / Start enums ───────────────────────────────────────────────────
     enum class SyncMode  { Internal, Host, MidiClock };
     enum class StartMode { TransportStart, NoteTriggered };
+    static constexpr int kMaxChainSlots = 16;
+    using TextChain = std::array<PatternText303::Steps, kMaxChainSlots>;
 
     // ── Event callback ───────────────────────────────────────────────────────
     /** Install before the first processBlock call. Always called on the audio thread. */
@@ -268,11 +273,33 @@ public:
 
     void stop()
     {
+        _chain.count = 0;
+        _chainViewIndex = -1;
         if (! _running) return;
         _running = false;
         _pitchPlayhead = -1;
         clearStackInternal (true);
     }
+
+    // Called off the audio thread. The audio thread picks up the whole decoded chain
+    // before clocking, so no slot parsing or storage access can land on a bar boundary.
+    bool queueTextChain (const TextChain& text, int count, float bpm)
+    {
+        if (count < 1 || count > kMaxChainSlots || ! (bpm >= 20.0f && bpm <= 300.0f)
+            || getSyncMode() != SyncMode::Internal)
+            return false;
+        Chain next {};
+        next.count = count;
+        next.bpm = bpm;
+        for (int i = 0; i < count; ++i)
+            decodeTextSteps (text[static_cast<std::size_t> (i)], next.steps[static_cast<std::size_t> (i)].data());
+        juce::SpinLock::ScopedLockType lock (_chainLock);
+        _pendingChain = next;
+        _cancelChain.store (false, std::memory_order_release);
+        return true;
+    }
+
+    void cancelTextChain() { _cancelChain.store (true, std::memory_order_release); }
 
     /** Send note-offs for every held note without stopping.  Used when the host
      *  transport pauses behind a loop-wrap: the gate position must not reset,
@@ -353,6 +380,7 @@ public:
                 && _startMode == StartMode::TransportStart)
                 start();
         }
+        applyTextChain (mode);
 
         // ── MIDI transport + note-triggered start ─────────────────────────────
         for (const auto meta : midiIn)
@@ -418,6 +446,27 @@ public:
     // =========================================================================
     // ── Per-step setters / getters — UI-thread-safe ───────────────────────────
     // =========================================================================
+
+    // Replace all steps together; no flags from the old pattern carry over.
+    bool loadTextPattern (std::string_view text)
+    {
+        const auto pattern = PatternText303::parse (text);
+        if (! pattern)
+            return false;
+        cancelTextChain();
+        juce::SpinLock::ScopedLockType lk (_dataLock);
+        pushSnapshot (_undo, _undoCount);
+        _redoCount = 0;
+        decodeTextSteps (*pattern, _data.step);
+        _data.stepLength = SEQ303_STEP_MAX;
+        return true;
+    }
+
+    void setStepVoice (int step, PatternText303::Voice voice)
+    {
+        juce::SpinLock::ScopedLockType lk (_dataLock);
+        _data.step[step].voice = voice;
+    }
 
     /** rest(step, state) — mirrors Engine303::rest().  A played step drops its
      *  tie, as in the aciduino step editor. */
@@ -1123,13 +1172,14 @@ private:
     // ── onStep — fires once per 16th-note step (every 24 ticks) ──────────────
     void onStep (uint32_t stepTick, double sampleOffset, double onsetFrac)
     {
-        const uint8_t stepLen = _data.stepLength;
+        const uint8_t stepLen = _chain.count > 0 ? SEQ303_STEP_MAX : _data.stepLength;
+        const auto* steps = chainSteps (stepTick);
 
         // Reverse playback runs last step to first
         const bool    rev     = _reversePlay.load (std::memory_order_relaxed);
         const uint8_t fwdPos  = static_cast<uint8_t>(stepTick % stepLen);
         const uint8_t stepPos = rev ? static_cast<uint8_t>(stepLen - 1 - fwdPos) : fwdPos;
-        const auto    isTied  = [this] (uint8_t p) { return _data.step[p].rest && _data.step[p].tie; };
+        const auto    isTied  = [steps] (uint8_t p) { return steps[p].rest && steps[p].tie; };
 
         // A tied section whose effective direction is the opposite of the pattern's (a reversed
         // note played forward, or a flagged note under reverse playback) mirrors the step
@@ -1176,14 +1226,14 @@ private:
 
         if (! rev)
         {
-            const StepData303& at = _data.step[stepPos];
+            const StepData303& at = steps[stepPos];
             if (at.rest) return;
 
             uint8_t nextStep = stepPos;
             for (uint8_t i = 1; i <= lookaheadBound; ++i)
             {
                 nextStep = static_cast<uint8_t>((nextStep + 1) % lookaheadBound);
-                const StepData303& next = _data.step[nextStep];
+                const StepData303& next = steps[nextStep];
 
                 if (next.rest && next.tie)
                 {
@@ -1217,12 +1267,12 @@ private:
                     p = prev (p);
                     ++k;
                 }
-                if (_data.step[p].rest) return;
+                if (steps[p].rest) return;
                 srcPos    = p;
                 endStep   = stepTick + k;
                 tiedRests = static_cast<uint8_t>(k);
             }
-            else if (_data.step[stepPos].rest || isTied (after))
+            else if (steps[stepPos].rest || isTied (after))
             {
                 return;   // plain rest, mid-run tied rest, or a note already played by its run
             }
@@ -1237,7 +1287,7 @@ private:
                 sender = prev (sender);
                 ++j;
             }
-            const StepData303& s = _data.step[sender];
+            const StepData303& s = steps[sender];
             if (sender != srcPos && ! s.rest && (s.slide || s.hammer))
             {
                 endStep += 1;
@@ -1245,7 +1295,7 @@ private:
             }
         }
 
-        const StepData303& cur = _data.step[srcPos];
+        const StepData303& cur = steps[srcPos];
 
         // A muted note is choked: shorten the plain gate (slide / tie extensions stay intact)
         if (cur.mute && endStep == stepTick)
@@ -1273,9 +1323,10 @@ private:
         }
 
         // ── Note resolution ───────────────────────────────────────────────────
-        const int pitchStep = _data.pitchLength != 0 ? resolvePitchStep (stepTick - fwdPos + srcPos, stepLen) : srcPos;
+        const int pitchStep = _chain.count == 0 && _data.pitchLength != 0
+                                ? resolvePitchStep (stepTick - fwdPos + srcPos, stepLen) : srcPos;
         _pitchPlayhead.store (pitchStep, std::memory_order_relaxed);
-        uint8_t note = _data.step[pitchStep].note;
+        uint8_t note = steps[pitchStep].note;
         if (_data.tune > 0)
             note = _harmonizer.harmonize (note) + static_cast<uint8_t>(_data.tune - 1);
 
@@ -1302,7 +1353,8 @@ private:
                       cur.mute,
                       cur.reverse != rev,
                       rev ? cur.hammer : _hammerIn,   // in reverse the legato flag sits on the note played next
-                      gateTicks * _tickSamples);
+                      gateTicks * _tickSamples,
+                      cur.voice);
                 break;
             }
         }
@@ -1372,7 +1424,7 @@ private:
      *  CPU-timing interrupt grid. */
     void send (Acid303EventType type, uint8_t note, uint8_t velocity, double sampleOffset,
                bool mute = false, bool reverse = false, bool hammer = false,
-               double gateSamples = 0.0)
+               double gateSamples = 0.0, PatternText303::Voice voice = {})
     {
         const double t = static_cast<double>(_blockStart) + sampleOffset;
         int64_t      at;
@@ -1396,7 +1448,7 @@ private:
                 if (_queue[i].ev.type == Acid303EventType::NoteOff && _queue[i].at > at)
                     _queue[i].at = at;
 
-        Acid303Event ev { type, note, velocity, 0, mute, hammer, reverse, gateSamples };
+        Acid303Event ev { type, note, velocity, 0, mute, hammer, reverse, gateSamples, voice };
         if (_queueCount == kQueueSize)
         {
             ev.sampleOffset = static_cast<int>(juce::jlimit<int64_t> (0, std::max (0, _blockLength - 1), at - _blockStart));
@@ -1452,6 +1504,7 @@ private:
             _data.step[i].mute   = false;
             _data.step[i].hammer = false;
             _data.step[i].reverse = false;
+            _data.step[i].voice = {};
         }
     }
 
@@ -1487,6 +1540,74 @@ private:
     }
 
     using Steps = std::array<StepData303, SEQ303_STEP_MAX>;
+
+    struct Chain
+    {
+        std::array<Steps, kMaxChainSlots> steps {};
+        int count { 0 };
+        float bpm { 120.0f };
+    };
+
+    static void decodeTextSteps (const PatternText303::Steps& pattern, StepData303* output)
+    {
+        static_assert (SEQ303_STEP_MAX == PatternText303::Steps {}.size());
+        for (std::size_t i = 0; i < pattern.size(); ++i)
+        {
+            const auto& input = pattern[i];
+            auto& step = output[i];
+            step = StepData303 {};
+            step.rest = input.note == PatternText303::rest;
+            if (! step.rest)
+                step.note = static_cast<uint8_t> (input.note);
+            step.accent = input.accent;
+            step.voice = input.voice;
+        }
+    }
+
+    void applyTextChain (SyncMode mode)
+    {
+        const juce::SpinLock::ScopedTryLockType lock (_chainLock);
+        if (! lock.isLocked())
+            return;
+        if (_cancelChain.exchange (false, std::memory_order_acq_rel))
+        {
+            _pendingChain.count = 0;
+            _chain.count = 0;
+            _chainViewIndex = -1;
+            return;
+        }
+        if (_pendingChain.count == 0)
+            return;
+        if (mode == SyncMode::Internal)
+        {
+            stop();
+            _chain = _pendingChain;
+            setTempo (_chain.bpm);
+            updateSamplesPerTick();
+            _reversePlay.store (false, std::memory_order_relaxed);
+            start();
+        }
+        _pendingChain.count = 0;
+    }
+
+    const StepData303* chainSteps (uint32_t stepTick)
+    {
+        if (_chain.count == 0)
+            return _data.step;
+        const auto slot = (stepTick / SEQ303_STEP_MAX) % static_cast<uint32_t> (_chain.count);
+        const auto& steps = _chain.steps[slot];
+        if (_chainViewIndex != static_cast<int> (slot))
+        {
+            const juce::SpinLock::ScopedTryLockType lock (_dataLock);
+            if (lock.isLocked() && ! _cancelChain.load (std::memory_order_acquire))
+            {
+                std::copy (steps.begin(), steps.end(), _data.step);
+                _data.stepLength = SEQ303_STEP_MAX;
+                _chainViewIndex = static_cast<int> (slot);
+            }
+        }
+        return steps.data();
+    }
 
     /** Push the current steps onto `stack`, dropping the oldest when full.
      *  Must be called with _dataLock held. */
@@ -1609,6 +1730,10 @@ private:
     // Pattern data — UI-thread writes under _dataLock, audio-thread reads
     TrackData303           _data;
     mutable juce::SpinLock _dataLock;
+    juce::SpinLock         _chainLock;
+    std::atomic<bool>      _cancelChain { false };
+    Chain                  _pendingChain, _chain;
+    int                    _chainViewIndex { -1 };
 
     // Note stack — audio thread only, no lock needed
     NoteStackEntry303      _stack[SEQ303_NOTE_STACK_SIZE];

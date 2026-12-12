@@ -331,21 +331,9 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
     seqPlayButton->setTooltip("Play / Stop\nHost or MIDI Clock sync follows the external transport.");
     seqPlayButton->onClick = [this]
     {
-        auto& seq = processorRef.getSequencer();
-        if (seqPlayButton->getToggleState())
-        {
-            // Host / MIDI Clock sync: there is nothing to play until the external
-            // clock runs. Stay off instead of going red and silent.
-            if (seq.getSyncMode() != AcidSequencer303::SyncMode::Internal && ! seq.getClockAlive())
-            {
-                seqPlayButton->setToggleState(false, juce::dontSendNotification);
-                return;
-            }
-            seq.setReversePlayback(false);
-        }
-        processorRef.seqCommand(seqPlayButton->getToggleState()
-                                    ? JC303::SeqCommand::Play
-                                    : JC303::SeqCommand::Stop);
+        // External sync cannot start until its clock is running.
+        if (! processorRef.requestSequencerPlayback (seqPlayButton->getToggleState()))
+            seqPlayButton->setToggleState (false, juce::dontSendNotification);
     };
     // shift-click: start playing in reverse, or flip the direction while running
     seqPlayButton->onShiftClick = [this]

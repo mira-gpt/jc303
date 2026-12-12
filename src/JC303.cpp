@@ -1,4 +1,8 @@
+#include <charconv>
 #include <cmath>
+#include <cstring>
+#include <tuple>
+#include <vector>
 
 #include "JC303.h"
 #include "dsp/tuning/TuningFileLoader.h"
@@ -7,8 +11,90 @@
 
 #include <clap/factory/preset-discovery.h>
 
+#if JUCE_LINUX
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
 namespace
 {
+#if JUCE_LINUX
+    constexpr int kFileInboxTimer = 1;
+    constexpr int kTimelineInboxTimer = 2;
+    constexpr gid_t kInvalidDjGroup = static_cast<gid_t> (-1);
+
+    std::optional<gid_t> djControlGroup()
+    {
+        const auto value = juce::SystemStats::getEnvironmentVariable ("DJ_CONTROL_GID", {}).toStdString();
+        if (value.empty())
+            return std::nullopt;
+        gid_t gid = kInvalidDjGroup;
+        const auto result = std::from_chars (value.data(), value.data() + value.size(), gid);
+        if (result.ec != std::errc {} || result.ptr != value.data() + value.size() || gid == kInvalidDjGroup)
+            return kInvalidDjGroup;
+        if (gid == ::getegid())
+            return gid;
+        const int count = ::getgroups (0, nullptr);
+        if (count > 0)
+        {
+            std::vector<gid_t> groups (static_cast<std::size_t> (count));
+            const int found = ::getgroups (count, groups.data());
+            if (found >= 0 && std::find (groups.begin(), groups.begin() + found, gid) != groups.begin() + found)
+                return gid;
+        }
+        return kInvalidDjGroup;
+    }
+
+    bool djControlDirectory (const juce::File& dir, std::optional<gid_t> group)
+    {
+        struct stat info {};
+        return ::lstat (dir.getFullPathName().toRawUTF8(), &info) == 0 && S_ISDIR (info.st_mode)
+            && (group ? *group != kInvalidDjGroup && info.st_gid == *group && (info.st_mode & 02077) == 02070
+                      : info.st_uid == ::geteuid() && (info.st_mode & 077) == 0);
+    }
+
+    // Private inbox files are atomically replaced by GDO. Ignore non-regular
+    // or public files; opening a FIFO must not block the message thread.
+    juce::String takeLocalRequest (const juce::File& file, juce::String& previous, std::optional<gid_t> group)
+    {
+        const int fd = ::open (file.getFullPathName().toRawUTF8(),
+                               O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0)
+            return {};
+        struct stat status {};
+        char bytes[512];
+        ssize_t count = 0;
+        if (::fstat (fd, &status) == 0 && S_ISREG (status.st_mode)
+            && (group ? *group != kInvalidDjGroup && status.st_gid == *group && (status.st_mode & 017) == 0
+                            && (status.st_mode & 040) != 0
+                      : status.st_uid == ::geteuid() && (status.st_mode & 077) == 0)
+            && status.st_size > 0 && status.st_size < static_cast<off_t> (sizeof bytes))
+            count = ::read (fd, bytes, sizeof bytes);
+        ::close (fd);
+        if (count != status.st_size || count <= 0)
+            return {};
+
+        const auto request = juce::String::fromUTF8 (bytes, static_cast<int> (count)).trimEnd();
+        if (request == previous || request.indexOfChar (' ') != 32
+            || ! request.substring (0, 32).containsOnly ("0123456789abcdef"))
+            return {};
+        previous = request;
+        return request.substring (33);
+    }
+
+    bool validLocalVolume (const juce::String& level)
+    {
+        if (level.isEmpty() || level.length() > 8 || (level[0] != '0' && level[0] != '1'))
+            return false;
+        return level.length() == 1
+            || (level.length() >= 3 && level[1] == '.'
+                && level.substring (2).containsOnly (level[0] == '1' ? "0" : "0123456789"));
+    }
+#endif
+
     // Time mappings shared by the parameter text and setParameter, so the menu shows what you hear
     double decayMs (double v)  { return linToLin (v, 0.0, 1.0, 30.0, 3000.0); }
     double attackMs (double v) { return linToExp (v, 0.0, 1.0, 0.3, 3000.0); }
@@ -644,7 +730,7 @@ JC303::JC303()
     _sequencer.onNoteEvent = [this] (const Acid303Event& ev)
     {
         if (_pendingCount < kPendingMax)
-            _pendingNotes[_pendingCount++] = { ev.type, ev.note, ev.velocity, ev.sampleOffset, ev.mute, ev.hammer, ev.reverse, ev.gateSamples };
+            _pendingNotes[_pendingCount++] = ev;
     };
 
     // Sequence defaults: push the APVTS startup values into the engine.  A
@@ -664,10 +750,383 @@ JC303::JC303()
 
     // Seed the user's presets directory from the embedded copies on first run, then load the factory presets.
     ensureFactoryPresets();
+
+#if JUCE_LINUX
+    // Explicit opt-in; plugins hosted by a DAW never watch this inbox.
+    const auto inbox = juce::SystemStats::getEnvironmentVariable ("JC303_PATTERN_DIR", {});
+    const auto instance = juce::SystemStats::getEnvironmentVariable ("JC303_INSTANCE", "1");
+    const int number = instance.getIntValue();
+    if (wrapperType == wrapperType_Standalone && inbox.startsWithChar ('/')
+        && number >= 1 && number <= 16 && instance == juce::String (number))
+    {
+        const juce::File directory (inbox);
+        controlGroup = djControlGroup();
+        if (! djControlDirectory (directory, controlGroup))
+            return;
+        const auto stem = "instance-" + instance;
+        patternInbox = directory.getChildFile (stem + ".current");
+        if (number == 1)
+        {
+            playInbox = directory.getChildFile (stem + ".play");
+            volumeInbox = directory.getChildFile (stem + ".vol");
+            // Transport and knob commands are live-only; never replay a
+            // previous instance's requests after a restart.
+            takeLocalRequest (playInbox, lastPlayRequest, controlGroup);
+            takeLocalRequest (volumeInbox, lastVolumeRequest, controlGroup);
+        }
+        startTimer (kFileInboxTimer, 100);
+        startTimelineInbox (directory.getChildFile (stem + ".timeline.sock"));
+    }
+#endif
+}
+
+void JC303::startTimelineInbox (const juce::File& path)
+{
+#if JUCE_LINUX
+    const auto fullPath = path.getFullPathName();
+    struct sockaddr_un address {};
+    if (! djControlDirectory (path.getParentDirectory(), controlGroup)
+        || fullPath.getNumBytesAsUTF8() >= sizeof address.sun_path)
+        return;
+    const int fd = ::socket (AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return;
+    address.sun_family = AF_UNIX;
+    std::memcpy (address.sun_path, fullPath.toRawUTF8(), fullPath.getNumBytesAsUTF8() + 1);
+    if (::bind (fd, reinterpret_cast<const struct sockaddr*> (&address), sizeof address) != 0)
+    {
+        ::close (fd);
+        return;
+    }
+    struct stat mode {};
+    if (::lstat (address.sun_path, &mode) != 0 || ! S_ISSOCK (mode.st_mode)
+        || mode.st_uid != ::geteuid()
+        || (controlGroup && mode.st_gid != *controlGroup && ::chown (address.sun_path, -1, *controlGroup) != 0)
+        || ::chmod (address.sun_path, controlGroup ? 0660 : 0600) != 0)
+    {
+        ::close (fd);
+        ::unlink (address.sun_path);
+        return;
+    }
+    timelineSocket = fd;
+    timelineSocketPath = path;
+    for (auto* parameter : getParameters())
+    {
+        auto* knob = dynamic_cast<juce::RangedAudioParameter*> (parameter);
+        if (knob == nullptr || knob->isBoolean())
+            continue;
+        const auto id = knob->getParameterID().toStdString();
+        MusicEventRecord record { 'k' };
+        if (id == "overdriveLevel")
+            record[0] = 'v'; // Preserve the existing "drive" event.
+        else
+        {
+            if (id.empty() || id.size() >= record.size() - 3)
+                continue;
+            std::copy (id.begin(), id.end(), record.begin() + 3);
+        }
+        musicKnobs.push_back ({ knob, record });
+    }
+    musicEvents[0] = MusicEventRecord { 's' };
+    musicEventRevision = 1;
+    startTimer (kTimelineInboxTimer, 10);
+#else
+    juce::ignoreUnused (path);
+#endif
+}
+
+static std::array<uint8_t, 67> encodeLivePattern (const AcidSequencer303& sequencer)
+{
+    TrackData303 snapshot;
+    sequencer.copyTrackData (snapshot);
+    static_assert (SEQ303_STEP_MAX == 16);
+    std::array<uint8_t, 67> reply { 'P', '1', snapshot.stepLength };
+    for (std::size_t step = 0; step < SEQ303_STEP_MAX; ++step)
+    {
+        const auto& entry = snapshot.step[step];
+        const auto offset = 3 + 4 * step;
+        reply[offset] = entry.note;
+        reply[offset + 1] = static_cast<uint8_t> (entry.rest | (entry.accent << 1) | (entry.slide << 2)
+            | (entry.tie << 3) | (entry.mute << 4) | (entry.hammer << 5) | (entry.reverse << 6));
+        reply[offset + 2] = static_cast<uint8_t> (entry.voice.waveform);
+        reply[offset + 3] = static_cast<uint8_t> (entry.voice.drive);
+    }
+    return reply;
+}
+
+static constexpr int musicKnobScale = 1000;
+
+static int musicKnobValue (const juce::RangedAudioParameter& parameter)
+{
+    const auto value = parameter.getValue();
+    if (! std::isfinite (value) || value < 0.0f || value > 1.0f)
+        return -1;
+    return static_cast<int> (std::lround (value * musicKnobScale));
+}
+
+void JC303::setRemoteParameter (const juce::String& id, float normalised)
+{
+    auto* parameter = parameters.getParameter (id);
+    if (parameter == nullptr)
+        return;
+    const auto before = parameter->getValue();
+    parameter->setValueNotifyingHost (normalised);
+    if (parameter->getValue() == before)
+        return;
+
+    // The local control bridge already knows it made this change. Use the
+    // resulting (possibly snapped) value as the starting point for panel edits.
+    if (id == "switchOverdriveState")
+        lastEventDistortion = parameter->getValue() >= 0.5f ? 1 : 0;
+    else
+        for (auto& knob : musicKnobs)
+            if (knob.parameter == parameter)
+            {
+                knob.eventBaseline = musicKnobValue (*parameter);
+                break;
+            }
+}
+
+void JC303::sampleMusicEvents()
+{
+    const auto now = juce::Time::getMillisecondCounter();
+    if (now - lastMusicEventTick < 150)
+        return;
+    lastMusicEventTick = now;
+    const auto push = [this] (const MusicEventRecord& record)
+    {
+        musicEvents[musicEventRevision % musicEvents.size()] = record;
+        ++musicEventRevision;
+    };
+    const auto pattern = encodeLivePattern (_sequencer);
+    if (lastEventPattern[0] != 0 && lastEventPattern != pattern)
+    {
+        MusicEventRecord record { 'p' };
+        std::copy (pattern.begin(), pattern.end(), record.begin() + 1);
+        push (record);
+    }
+    lastEventPattern = pattern;
+
+    if (auto* toggle = parameters.getParameter ("switchOverdriveState"))
+    {
+        const int enabled = toggle->getValue() >= 0.5f ? 1 : 0;
+        if (lastEventDistortion >= 0 && enabled != lastEventDistortion)
+            push (MusicEventRecord { 'd', static_cast<uint8_t> (enabled) });
+        lastEventDistortion = enabled;
+    }
+    constexpr int knobThreshold = musicKnobScale / 10;
+    for (auto& knob : musicKnobs)
+    {
+        const auto current = musicKnobValue (*knob.parameter);
+        if (current < 0)
+            continue;
+        if (knob.eventBaseline < 0)
+            knob.eventBaseline = current;
+        else if (std::abs (current - knob.eventBaseline) >= knobThreshold)
+        {
+            knob.record[1] = static_cast<uint8_t> (current & 255);
+            knob.record[2] = static_cast<uint8_t> (current >> 8);
+            push (knob.record);
+            knob.eventBaseline = current;
+        }
+    }
+}
+
+void JC303::pollTimelineInbox()
+{
+#if JUCE_LINUX
+    sampleMusicEvents();
+    // Keep only the latest value per control if a GUI tick ran late.
+    int level = -1;
+    int bpm = -1;
+    std::array knobs {
+        std::tuple { 'c', "cutoff", -1 },
+        std::tuple { 'r', "resonance", -1 },
+        std::tuple { 'e', "envmod", -1 },
+        std::tuple { 'y', "decay", -1 },
+    };
+    for (int i = 0; i < 32; ++i)
+    {
+        char bytes[16 * 257 + 8];
+        struct sockaddr_un peer {};
+        socklen_t peerSize = sizeof peer;
+        const auto count = ::recvfrom (timelineSocket, bytes, sizeof bytes, MSG_DONTWAIT | MSG_TRUNC,
+                                      reinterpret_cast<struct sockaddr*> (&peer), &peerSize);
+        if (count < 0)
+            break;
+        if (count < 2 || count > static_cast<ssize_t> (sizeof bytes))
+            continue;
+        if (count == 2 && (bytes[0] == 'p' || bytes[0] == 'e') && bytes[1] == '?')
+        {
+            if (peerSize > sizeof peer || peer.sun_family != AF_UNIX || peer.sun_path[0] != '/'
+                || peer.sun_path[sizeof peer.sun_path - 1] != '\0')
+                continue;
+            const juce::File destination (juce::String::fromUTF8 (peer.sun_path));
+            const auto directory = timelineSocketPath.getParentDirectory();
+            if (destination.getParentDirectory() != directory
+                || ! destination.getFileName().startsWith (".snapshot-")
+                || ! destination.hasFileExtension ("sock")
+                || ! djControlDirectory (directory, controlGroup))
+                continue;
+            struct stat mode {};
+            if (::lstat (peer.sun_path, &mode) != 0 || ! S_ISSOCK (mode.st_mode)
+                || !(controlGroup ? mode.st_gid == *controlGroup && (mode.st_mode & 07) == 0
+                                  : mode.st_uid == ::geteuid() && (mode.st_mode & 077) == 0))
+                continue;
+
+            if (bytes[0] == 'p')
+            {
+                const auto reply = encodeLivePattern (_sequencer);
+                ::sendto (timelineSocket, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
+                          reinterpret_cast<const struct sockaddr*> (&peer), peerSize);
+            }
+            else
+            {
+                const auto total = std::min<std::uint64_t> (musicEventRevision, musicEvents.size());
+                std::string reply = "E1 " + musicEventSession.toString().toStdString() + " "
+                    + std::to_string (musicEventRevision) + " " + std::to_string (total) + "\n";
+                for (auto rev = musicEventRevision - total; rev < musicEventRevision; ++rev)
+                {
+                    const auto& record = musicEvents[rev % musicEvents.size()];
+                    reply.append (reinterpret_cast<const char*> (record.data()), record.size());
+                }
+                ::sendto (timelineSocket, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
+                          reinterpret_cast<const struct sockaddr*> (&peer), peerSize);
+            }
+            continue;
+        }
+        if (bytes[0] == 's')
+        {
+            startScheduledChain (std::string_view (bytes + 1, static_cast<std::size_t> (count - 1)));
+            continue;
+        }
+        if (count > 8)
+            continue;
+        const auto value = juce::String::fromUTF8 (bytes + 1, static_cast<int> (count - 1));
+        if (value.length() != count - 1 || ! value.containsOnly ("0123456789"))
+            continue;
+        const int parsed = value.getIntValue();
+        if (bytes[0] == 'd' && parsed <= 1000000)
+            level = parsed;
+        if (bytes[0] == 't' && parsed >= 20 && parsed <= 300)
+            bpm = parsed;
+        if (parsed <= 1000000)
+            for (auto& [code, id, latest] : knobs)
+                if (bytes[0] == code)
+                    latest = parsed;
+    }
+    if (bpm >= 0)
+        if (auto* tempo = parameters.getParameter ("seqTempo"))
+            setRemoteParameter ("seqTempo", tempo->convertTo0to1 (static_cast<float> (bpm)));
+    for (const auto& [code, id, latest] : knobs)
+        if (latest >= 0)
+            setRemoteParameter (id, static_cast<float> (latest) / 1000000.0f);
+    if (level >= 0)
+    {
+        if (auto* enabled = parameters.getParameter ("switchOverdriveState"))
+            if (enabled->getValue() < 0.5f)
+                setRemoteParameter ("switchOverdriveState", 1.0f);
+        setRemoteParameter ("overdriveLevel", static_cast<float> (level) / 1000000.0f);
+    }
+#endif
+}
+
+void JC303::startScheduledChain (std::string_view packet)
+{
+    const auto separator = packet.find ('\n');
+    if (separator == std::string_view::npos || separator == 0 || separator > 6)
+        return;
+    int tempo = 0;
+    const auto result = std::from_chars (packet.data(), packet.data() + separator, tempo);
+    if (result.ec != std::errc {} || result.ptr != packet.data() + separator
+        || tempo < 20000 || tempo > 300000)
+        return;
+    packet.remove_prefix (separator + 1);
+    AcidSequencer303::TextChain chain {};
+    int slots = 0;
+    while (! packet.empty())
+    {
+        const auto end = packet.find ('\n');
+        const auto text = packet.substr (0, end);
+        if (slots == AcidSequencer303::kMaxChainSlots || text.size() > 256)
+            return;
+        const auto steps = PatternText303::parse (text);
+        if (! steps)
+            return;
+        chain[static_cast<std::size_t> (slots++)] = *steps;
+        if (end == std::string_view::npos)
+            break;
+        packet.remove_prefix (end + 1);
+        if (packet.empty())
+            return;
+    }
+
+    if (_sequencer.getSyncMode() != AcidSequencer303::SyncMode::Internal || slots == 0)
+        return;
+    if (auto* length = parameters.getParameter ("seqLength"))
+        setRemoteParameter ("seqLength", length->convertTo0to1 (16.0f));
+    const auto bpm = static_cast<float> (tempo) / 1000.0f;
+    if (auto* speed = parameters.getParameter ("seqTempo"))
+        setRemoteParameter ("seqTempo", speed->convertTo0to1 (std::round (bpm)));
+    _sequencer.queueTextChain (chain, slots, bpm);
+}
+
+void JC303::timerCallback (int timerId)
+{
+#if JUCE_LINUX
+    if (timerId == kTimelineInboxTimer)
+    {
+        pollTimelineInbox();
+        return;
+    }
+    if (! djControlDirectory (patternInbox.getParentDirectory(), controlGroup))
+        return;
+    const auto pattern = takeLocalRequest (patternInbox, lastPatternRequest, controlGroup);
+    if (pattern.isNotEmpty() && _sequencer.loadTextPattern (pattern.toStdString()))
+    {
+        if (auto* length = parameters.getParameter ("seqLength"))
+            setRemoteParameter ("seqLength", length->convertTo0to1 (16.0f));
+        updateHostDisplay (juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true));
+    }
+
+    if (volumeInbox != juce::File {})
+    {
+        const auto level = takeLocalRequest (volumeInbox, lastVolumeRequest, controlGroup);
+        if (validLocalVolume (level))
+            setRemoteParameter ("volume", level.getFloatValue());
+
+        const auto play = takeLocalRequest (playInbox, lastPlayRequest, controlGroup);
+        if (play == "0" || play == "1")
+            requestSequencerPlayback (play == "1");
+    }
+#else
+    juce::ignoreUnused (timerId);
+#endif
+}
+
+bool JC303::requestSequencerPlayback (bool play)
+{
+    if (play)
+    {
+        if (_sequencer.getSyncMode() != AcidSequencer303::SyncMode::Internal && ! _sequencer.getClockAlive())
+            return false;
+        _sequencer.setReversePlayback (false);
+    }
+    seqCommand (play ? SeqCommand::Play : SeqCommand::Stop);
+    return true;
 }
 
 JC303::~JC303()
 {
+#if JUCE_LINUX
+    stopTimer (kFileInboxTimer);
+    stopTimer (kTimelineInboxTimer);
+    if (timelineSocket >= 0)
+    {
+        ::close (timelineSocket);
+        ::unlink (timelineSocketPath.getFullPathName().toRawUTF8());
+    }
+#endif
     cancelPendingUpdate();
     parameters.removeParameterListener("waveform", this);
     parameters.removeParameterListener("tuning", this);
@@ -934,6 +1393,7 @@ void JC303::applySeqCommands()
         break;
 
     case SeqCommand::Stop:
+        _sequencer.cancelTextChain();
         _sequencer.stop();
         break;
 
@@ -1008,7 +1468,7 @@ void JC303::applySeqCommands()
 // Applies every cheap DSP parameter from the current APVTS atomic values. Audio-thread only.
 void JC303::updateOpen303Parameters()
 {
-    setParameter(WAVEFORM, *waveForm);
+    setParameter(WAVEFORM, patternWaveform());
     setParameter(TUNING, *tuning);
     setParameter(CUTOFF, *cutoffFreq);
     setParameter(RESONANCE, *resonance);
@@ -1483,7 +1943,7 @@ void JC303::prepareToPlay (double sampleRate, int samplesPerBlock)
     // init guitarML
     guitarML.prepareProcessing(sampleRate, samplesPerBlock);
     // init overdrive dry/wet processor
-    overdriveMix.prepare ({ sampleRate, (uint32_t) samplesPerBlock, 2 });
+    overdriveMix.prepare ({ sampleRate, (uint32_t) samplesPerBlock, 1 });
     overdriveMix.setMixingRule (juce::dsp::DryWetMixingRule::sin3dB);
     preVcaOverdrive.prepare (sampleRate);
     overdriveDisperser.prepare (sampleRate);
@@ -1492,6 +1952,7 @@ void JC303::prepareToPlay (double sampleRate, int samplesPerBlock)
     // 960 PPQN is the JUCE default and is compatible with all major DAWs.
     // The sequencer adapts all pulse maths to this resolution.
     _sequencer.prepare (sampleRate, 960.0);
+    setPatternVoice ({});
     _pendingCount     = 0;
     _wasHostPlaying   = false;
     _hostStoppedSeconds = 0.0;
@@ -1527,10 +1988,33 @@ bool JC303::isBusesLayoutSupported (const BusesLayout& layouts) const
   #endif
 }
 
+float JC303::patternWaveform() const
+{
+    switch (_patternVoice.waveform)
+    {
+        case PatternText303::Waveform::Saw:    return 0.0f;
+        case PatternText303::Waveform::Square: return 1.0f;
+        case PatternText303::Waveform::Panel:  return waveForm->load();
+    }
+    return waveForm->load();
+}
+
+void JC303::setPatternVoice (PatternText303::Voice voice)
+{
+    const bool waveformChanged = _patternVoice.waveform != voice.waveform;
+    _patternVoice = voice;
+    if (waveformChanged)
+        setParameter (WAVEFORM, patternWaveform());
+}
+
 void JC303::render303(juce::AudioBuffer<float>& buffer, int beginSample, int endSample)
 {
+    if (beginSample >= endSample)
+        return;
     auto* monoChannel = buffer.getWritePointer(0);
-    const bool preVca = *switchOverdriveState && *overdrivePreVca;
+    const bool drive = _patternVoice.drive == PatternText303::Drive::On
+        || (_patternVoice.drive == PatternText303::Drive::Panel && *switchOverdriveState);
+    const bool preVca = drive && *overdrivePreVca;
     open303Core.setPreVcaInsert(preVca ? &preVcaOverdrive : nullptr);
 
     double block[Open303::maxBlockSize];
@@ -1540,6 +2024,16 @@ void JC303::render303(juce::AudioBuffer<float>& buffer, int beginSample, int end
         open303Core.renderBlock(block, n);
         for (int i = 0; i < n; ++i)
             monoChannel[sample + i] = (float) block[i];
+    }
+    if (drive && ! preVca)
+    {
+        // A non-owning mono view keeps a post-VCA bypass change on the note boundary.
+        juce::AudioBuffer<float> segment (&monoChannel, 1, beginSample, endSample - beginSample);
+        auto* samples = segment.getWritePointer (0);
+        overdriveDisperser.process (samples, segment.getNumSamples());
+        overdriveMix.pushDrySamples (segment);
+        guitarML.processAudioBlock (segment);
+        overdriveMix.mixWetSamples (segment);
     }
 }
 
@@ -1660,6 +2154,8 @@ void JC303::renderMidi (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi
                              hostBpm,
                              hostLoopWrap,
                              hostPpqValid);
+    if (! _sequencer.isRunning())
+        setPatternVoice ({});
 
     // ── Sort pending sequencer events by sample position ──────────────────────
     // Typically 0–2 events per buffer; insertion sort is ideal here.
@@ -1700,6 +2196,7 @@ void JC303::renderMidi (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi
             if (_sequencerMuted.load(std::memory_order_acquire))
                 return;
 
+            setPatternVoice (ev.voice);
             open303Core.noteOn (ev.note, ev.velocity, 0, ev.mute, ev.hammer, ev.reverse, ev.gateSamples);
 
             // MIDI out: NoteOn
@@ -1817,6 +2314,7 @@ void JC303::renderMidi (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi
         // takes the voice and the next step takes it back.
         if (message.isNoteOn())
         {
+            setPatternVoice ({});
             open303Core.noteOn (message.getNoteNumber(), message.getVelocity(), 0);
         }
         else if (message.isNoteOff())
@@ -1879,12 +2377,10 @@ void JC303::processBlock (juce::AudioBuffer<float>& buffer,
     if (parametersNeedUpdate.exchange(false))
         updateOpen303Parameters();
 
-    // the LFO moves the overdrive dry/wet mix (both insert points) once per block
-    if (*switchOverdriveState) {
-        const float wet = juce::jlimit(0.0f, 1.0f, *overdriveDryWet + (float) open303Core.getLfoOverdriveMod());
-        overdriveMix.setWetMixProportion(wet);
-        preVcaOverdrive.mix.setWetMixProportion(wet);
-    }
+    // A sequencer note can enable either insert partway through this block.
+    const float wet = juce::jlimit(0.0f, 1.0f, *overdriveDryWet + (float) open303Core.getLfoOverdriveMod());
+    overdriveMix.setWetMixProportion(wet);
+    preVcaOverdrive.mix.setWetMixProportion(wet);
 
     // pass the host tempo to the core so the reverse-gate can snap its length prediction to the grid
     if (auto* ph = getPlayHead())
@@ -1900,14 +2396,6 @@ void JC303::processBlock (juce::AudioBuffer<float>& buffer,
 
     // sequencer tick + MIDI handling + sample-accurate audio render
     renderMidi (buffer, midiMessages);
-
-    // GuitarML overdrive (pre-VCA mode runs inside render303)
-    if (*switchOverdriveState && ! *overdrivePreVca) {
-        overdriveDisperser.process(buffer.getWritePointer(0), numSamples);
-        overdriveMix.pushDrySamples(buffer);
-        guitarML.processAudioBlock(buffer);
-        overdriveMix.mixWetSamples(buffer);
-    }
 
     // copy mono channel to stereo
     for (int ch = 1; ch < buffer.getNumChannels(); ++ch)
@@ -2047,6 +2535,10 @@ void JC303::getStateInformation (juce::MemoryBlock& destData)
         stepXml->setAttribute ("mute",   td.step[i].mute   ? 1 : 0);
         stepXml->setAttribute ("hammer", td.step[i].hammer ? 1 : 0);
         stepXml->setAttribute ("reverse", td.step[i].reverse ? 1 : 0);
+        if (td.step[i].voice.waveform != PatternText303::Waveform::Panel)
+            stepXml->setAttribute ("waveform", static_cast<int> (td.step[i].voice.waveform));
+        if (td.step[i].voice.drive != PatternText303::Drive::Panel)
+            stepXml->setAttribute ("drive", static_cast<int> (td.step[i].voice.drive));
         seqXml->addChildElement (stepXml.release());
     }
 
@@ -2121,6 +2613,12 @@ void JC303::setStateInformation (const void* data, int sizeInBytes)
                         _sequencer.setStepMute (i, stepXml->getIntAttribute ("mute",   0) != 0);
                         _sequencer.setHammer (i, stepXml->getIntAttribute ("hammer", 0) != 0);
                         _sequencer.setReverse(i, stepXml->getIntAttribute ("reverse", 0) != 0);
+                        _sequencer.setStepVoice (i, {
+                            static_cast<PatternText303::Waveform> (
+                                juce::jlimit (0, 2, stepXml->getIntAttribute ("waveform", 0))),
+                            static_cast<PatternText303::Drive> (
+                                juce::jlimit (0, 2, stepXml->getIntAttribute ("drive", 0)))
+                        });
                     }
                 }
             }
