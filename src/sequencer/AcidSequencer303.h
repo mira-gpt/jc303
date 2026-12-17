@@ -41,12 +41,14 @@
 #include <random>
 
 #include "Harmonizer.h"
+#include "MidiBeatClock303.h"
 #include "PatternText303.h"
 
 // =============================================================================
 // Constants  — exact values from engine_303.h
 // =============================================================================
-static constexpr int      SEQ303_STEP_MAX         = 16;   // STEP_MAX_SIZE_303
+static constexpr int      SEQ303_STEP_MAX         = PatternText303::stepsPerRow * PatternText303::rowCount;
+static constexpr int      SEQ303_DEFAULT_LENGTH   = PatternText303::stepsPerRow * PatternText303::defaultLoopRows;
 static constexpr int      SEQ303_NOTE_STACK_SIZE   = 3;    // NOTE_STACK_SIZE_303
 static constexpr uint8_t  SEQ303_NOTE_VELOCITY     = 70;   // NOTE_VELOCITY_303
 static constexpr uint8_t  SEQ303_ACCENT_VELOCITY   = 127;  // ACCENT_VELOCITY_303
@@ -98,7 +100,7 @@ struct NoteStackEntry303
 struct TrackData303
 {
     StepData303 step[SEQ303_STEP_MAX];
-    uint8_t     stepLength { SEQ303_STEP_MAX };
+    uint8_t     stepLength { SEQ303_DEFAULT_LENGTH };
     uint8_t     tune       { 0 };  // 0=off; 1+N = harmonize + N semitone offset
     uint8_t     pitchLength { 0 }; // 0 = off; N = loop the first N pitches across bars
 };
@@ -158,7 +160,7 @@ public:
     {
         {
             juce::SpinLock::ScopedLockType lk (_dataLock);
-            _data.stepLength = SEQ303_STEP_MAX;
+            _data.stepLength = SEQ303_DEFAULT_LENGTH;
             _data.tune       = 0;
             _data.pitchLength = 0;
             // A fresh instance starts empty: every step is a rest.
@@ -205,6 +207,7 @@ public:
         _blockStart      = 0;
         _queueCount      = 0;
         _lastMidiClock   = -1;
+        resetNumberedClock();
         _tickSamples     = _samplesPerTick;
         _clockAlive.store (false, std::memory_order_relaxed);
     }
@@ -215,8 +218,12 @@ public:
 
     void      setSyncMode  (SyncMode  m) { _syncMode.store  (m, std::memory_order_relaxed); }
     void      setStartMode (StartMode m) { _startMode.store (m, std::memory_order_relaxed); }
-    SyncMode  getSyncMode()  const       { return _syncMode.load  (std::memory_order_relaxed); }
+    SyncMode  getSyncMode()  const       { return getNumberedSync() ? SyncMode::MidiClock
+                                                                   : _syncMode.load (std::memory_order_relaxed); }
     StartMode getStartMode() const       { return _startMode.load (std::memory_order_relaxed); }
+    void setNumberedSync (bool on)       { _numberedSync.store (on, std::memory_order_relaxed); }
+    bool getNumberedSync() const        { return _numberedSync.load (std::memory_order_relaxed); }
+    bool isNumberedSyncLocked() const   { return _numberedLocked.load (std::memory_order_relaxed); }
 
     // =========================================================================
     // Internal tempo (SyncMode::Internal)
@@ -271,14 +278,15 @@ public:
         _running      = true;
     }
 
-    void stop()
+    void stop (int sampleOffset = 0)
     {
+        _midiJoinPending.store (false, std::memory_order_relaxed);
         _chain.count = 0;
         _chainViewIndex = -1;
         if (! _running) return;
         _running = false;
         _pitchPlayhead = -1;
-        clearStackInternal (true);
+        clearStackInternal (true, sampleOffset);
     }
 
     // Called off the audio thread. The audio thread picks up the whole decoded chain
@@ -308,6 +316,8 @@ public:
     void releaseHeldNotes() { clearStackInternal (true); }
 
     bool isRunning() const { return _running.load(); }
+    bool isMidiJoinPending() const { return _midiJoinPending.load (std::memory_order_relaxed); }
+    void joinOnMidiBar() { _midiJoinPending.store (true, std::memory_order_relaxed); }
 
     /** True when the clock currently driving the sequencer is live (the host is
      *  playing, or MIDI clock messages are arriving). Internal is live while it
@@ -353,23 +363,27 @@ public:
         // Read the sync mode once per buffer.  It is written from the UI
         // thread, so the change is observed here — all state mutation below
         // stays on the audio thread.
-        const SyncMode mode = _syncMode.load (std::memory_order_relaxed);
+        const bool numbered = getNumberedSync();
+        const SyncMode mode = numbered ? SyncMode::MidiClock : _syncMode.load (std::memory_order_relaxed);
 
         // ── Sync-mode change: land in a clean, predictable state ──────────────
         // Switching modes mid-playback must stop the sequencer and reset the
         // clock bookkeeping that belongs to the previous mode (_lastHostTick /
         // _tickCounter / _sampleAccum).  Without this, a stale host tick can
         // trigger a pathological catch-up run and cross-mode garbage.
-        if (mode != _lastMode)
+        if (mode != _lastMode || numbered != _wasNumbered)
         {
             _lastMode = mode;
+            _wasNumbered = numbered;
             stop();
+            resetNumberedClock();
             _lastHostTick  = -1;
             _lastHostPpq   = -1.0;
             _hostPpqStallCount = 0;
             _tickCounter   = 0;
             _sampleAccum   = 0.0;
             _lastMidiClock = -1;
+            _midiPhaseKnown = false;
             _tickSamples   = _samplesPerTick;
             _swingRelatch  = true;
 
@@ -385,6 +399,12 @@ public:
         // ── MIDI transport + note-triggered start ─────────────────────────────
         for (const auto meta : midiIn)
         {
+            if (numbered)
+            {
+                handleNumberedMidi (meta.data, meta.numBytes, meta.samplePosition);
+                continue;
+            }
+
             const auto msg       = meta.getMessage();
             const int  samplePos = meta.samplePosition;
 
@@ -392,6 +412,9 @@ public:
             {
                 if (msg.isMidiStart())
                 {
+                    _midiPulse = 0;
+                    _midiPhaseKnown = true;
+                    _midiJoinPending.store (false, std::memory_order_relaxed);
                     _tickCounter   = 0;
                     _sampleAccum   = 0.0;
                     _lastHostTick  = -1;
@@ -402,12 +425,30 @@ public:
                 }
                 else if (msg.isMidiStop())
                 {
+                    _midiPhaseKnown = false;
                     stop();
                 }
                 else if (msg.isMidiClock())
                 {
+                    constexpr int pulsesPerBar = 24 * 4;
+                    if (_midiPhaseKnown && _midiPulse % pulsesPerBar == 0
+                        && _midiJoinPending.exchange (false, std::memory_order_relaxed))
+                    {
+                        const auto lastClock = _lastMidiClock;
+                        if (_running)
+                            clearStackInternal (true);
+                        else
+                            start();
+                        _lastMidiClock = lastClock;
+                        _tickCounter = static_cast<uint32_t> (_midiPulse * 4);
+                        _swingRelatch = true;
+                        _hammerIn = false;
+                        _mirrorLeft = 0;
+                    }
                     if (_running) tickMidiClock (samplePos);
                     else          _lastMidiClock = _blockStart + samplePos;   // let the UI see a live clock before Start
+                    if (_midiPhaseKnown)
+                        ++_midiPulse;
                 }
             }
 
@@ -427,7 +468,9 @@ public:
                 break;
 
             case SyncMode::MidiClock:
-                break; // handled above per-message
+                if (numbered)
+                    advanceNumberedClock (_blockStart + numSamples);
+                break;
         }
 
         flushQueue (numSamples);
@@ -457,8 +500,24 @@ public:
         juce::SpinLock::ScopedLockType lk (_dataLock);
         pushSnapshot (_undo, _undoCount);
         _redoCount = 0;
+        clearStepDataInternal (true);
         decodeTextSteps (*pattern, _data.step);
-        _data.stepLength = SEQ303_STEP_MAX;
+        _data.stepLength = SEQ303_DEFAULT_LENGTH;
+        return true;
+    }
+
+    bool loadTextRow (int row, std::string_view text)
+    {
+        if (row < 1 || row > PatternText303::rowCount)
+            return false;
+        const auto pattern = PatternText303::parse (text);
+        if (! pattern)
+            return false;
+        cancelTextChain();
+        juce::SpinLock::ScopedLockType lock (_dataLock);
+        pushSnapshot (_undo, _undoCount);
+        _redoCount = 0;
+        decodeTextSteps (*pattern, _data.step + (row - 1) * PatternText303::stepsPerRow);
         return true;
     }
 
@@ -660,6 +719,31 @@ public:
             clearStepDataInternal (true);
         }
         setMute (false);
+    }
+
+    // Audio-thread command: clear one stored pattern, not the loop or its
+    // other slots. Snapshot the whole track so Undo restores the exact slot.
+    void clearPatternSlot (int slot)
+    {
+        if (slot < 0 || slot >= PatternText303::rowCount)
+            return;
+
+        cancelTextChain();
+        const auto first = slot * PatternText303::stepsPerRow;
+        const auto end = first + PatternText303::stepsPerRow;
+        {
+            juce::SpinLock::ScopedLockType lock (_dataLock);
+            pushSnapshot (_undo, _undoCount);
+            _redoCount = 0;
+            for (int step = first; step < end; ++step)
+            {
+                _data.step[step] = {};
+                _data.step[step].rest = true;
+            }
+        }
+        const auto current = getCurrentStep();
+        if (isRunning() && current >= first && current < end)
+            clearStackInternal (true);
     }
 
     // =========================================================================
@@ -1133,6 +1217,162 @@ private:
         }
     }
 
+    void resetNumberedClock()
+    {
+        _numberedStart = false;
+        _numberedClock.reset();
+        _numberedLocked.store (false, std::memory_order_relaxed);
+        _numberedNextTick = -1;
+        _correctionAt = -1;
+        _numberedMarkerPulse = -1;
+        _numberedMarkerTime = -1;
+        _numberedCycle = 0;
+        _numberedRenderedThrough = _blockStart;
+    }
+
+    void handleNumberedMidi (const uint8_t* bytes, int size, int offset)
+    {
+        // Mixxx sends M1, beat, cycle immediately before the first F8 of a beat.
+        const bool marker = size == 7 && bytes[0] == 0xf0 && bytes[1] == 0x7d
+                && bytes[2] == 0x4d && bytes[3] == 0x31 && bytes[6] == 0xf7
+                && bytes[4] >= 1 && bytes[4] <= bytes[5] && bytes[5] <= 127;
+        if (! marker && (size != 1 || (bytes[0] != 0xf8 && bytes[0] != 0xfa && bytes[0] != 0xfc)))
+            return;
+
+        const int64_t now = _blockStart + offset;
+        advanceNumberedClock (now);
+        if (marker)
+        {
+            _numberedMarkerTime = now;
+            _numberedMarker = bytes[4];
+            _numberedMarkerCycle = bytes[5];
+            return;
+        }
+        if (bytes[0] != 0xf8)
+        {
+            flushQueue (offset);
+            stop (offset);
+            resetNumberedClock();
+            _numberedStart = bytes[0] == 0xfa;
+            _numberedRenderedThrough = now;
+            _lastMidiClock = -1;
+            return;
+        }
+        if (! _numberedClock.receive (static_cast<double> (now), _sampleRate))
+            return;
+        _lastMidiClock = now;
+
+        const auto pulse = _numberedClock.pulse();
+        const bool transportStart = _numberedStart;
+        _numberedStart = false;
+        const auto fromMarker = now - _numberedMarkerTime;
+        if (_numberedMarkerTime < 0 || fromMarker > _sampleRate * 0.02
+            || (_numberedClock.ready() && fromMarker > _numberedClock.samplesPerTick() * 2.5))
+            return;
+        _numberedMarkerTime = -1;
+
+        const auto distance = pulse - _numberedMarkerPulse;
+        constexpr int perBeat = MidiBeatClock303::pulsesPerBeat;
+        const bool matches = _numberedMarkerPulse >= 0 && _numberedCycle == _numberedMarkerCycle
+                && distance % perBeat == 0
+                && (_numberedLastBeat - 1 + distance / perBeat) % _numberedCycle + 1 == _numberedMarker;
+        if (transportStart && _numberedMarker == 1)
+        {
+            start();
+            _lastMidiClock = now;
+            _numberedCycle = _numberedMarkerCycle;
+            _numberedLocked.store (true, std::memory_order_relaxed);
+            _numberedNextTick = 1;
+            _tickCounter = 1;
+            fireTick (0, static_cast<double> (offset));
+        }
+        else if (! matches && _running)
+        {
+            // Finish this beat instead of muting it. Spread any pulse-count
+            // error across the remaining ticks, then take the new beat number.
+            constexpr int beatTicks = MidiBeatClock303::ticksPerBeat;
+            const auto markerTick = pulse * MidiBeatClock303::ticksPerPulse;
+            const auto target = markerTick + beatTicks;
+            const int remaining = beatTicks - static_cast<int> (_tickCounter % beatTicks);
+            const auto error = target - (_numberedNextTick + remaining);
+            // A marker can arrive just before the beat it describes.
+            const int ticks = remaining + (error > beatTicks / 2 ? beatTicks : 0);
+            _correctionAt = _numberedNextTick + ticks;
+            _correctionTarget = target;
+            _correctionCycle = _numberedMarkerCycle;
+            _correctionBeat = _numberedMarker % _numberedMarkerCycle;
+            _correctionSteps = ticks;
+        }
+        else if (! matches)
+        {
+            // This beat may have arrived after its audio was rendered. Join
+            // on the next predicted beat instead of playing it back late.
+            flushQueue (offset);
+            stop (offset);
+            _numberedLocked.store (false, std::memory_order_relaxed);
+            _numberedNextTick = (pulse + perBeat) * MidiBeatClock303::ticksPerPulse;
+            _tickCounter = static_cast<uint32_t> ((_numberedMarker % _numberedMarkerCycle)
+                    * MidiBeatClock303::ticksPerBeat);
+            _numberedCycle = _numberedMarkerCycle;
+        }
+        _numberedLastBeat = _numberedMarker;
+        _numberedMarkerPulse = pulse;
+    }
+
+    void advanceNumberedClock (int64_t end)
+    {
+        auto cursor = _numberedRenderedThrough;
+        _numberedRenderedThrough = end;
+        if (_numberedClock.expired (static_cast<double> (end), _sampleRate)
+            || (_numberedMarkerPulse >= 0 && _numberedClock.pulse() - _numberedMarkerPulse
+                    > 4 * MidiBeatClock303::pulsesPerBeat))
+        {
+            stop (static_cast<int> (cursor - _blockStart));
+            resetNumberedClock();
+            _numberedRenderedThrough = end;
+            return;
+        }
+        if (_numberedNextTick < 0 || ! _numberedClock.ready())
+            return;
+
+        constexpr auto ticksPerPulse = MidiBeatClock303::ticksPerPulse;
+        while (cursor < end)
+        {
+            double tickPosition = static_cast<double> (_numberedNextTick);
+            if (_correctionAt >= 0)
+            {
+                const double progress = 1.0 - static_cast<double> (_correctionAt - _numberedNextTick) / _correctionSteps;
+                tickPosition += progress * (_correctionTarget - _correctionAt);
+            }
+            const auto planned = std::llround (_numberedClock.sampleAt (tickPosition / ticksPerPulse));
+            const auto at = std::max<int64_t> (cursor, planned);
+            if (at >= end)
+                break;
+            if (_numberedNextTick == _correctionAt)
+            {
+                _numberedNextTick = _correctionTarget;
+                _numberedCycle = _correctionCycle;
+                _tickCounter = static_cast<uint32_t> (_correctionBeat * MidiBeatClock303::ticksPerBeat);
+                _correctionAt = -1;
+            }
+            if (! _running)
+            {
+                const auto tick = _tickCounter;
+                const auto last = _lastMidiClock;
+                start();
+                _tickCounter = tick;
+                _lastMidiClock = last;
+                _numberedLocked.store (true, std::memory_order_relaxed);
+            }
+            _tickSamples = _numberedClock.samplesPerTick();
+            fireTick (_tickCounter, static_cast<double> (at - _blockStart));
+            _tickCounter = (_tickCounter + 1) % static_cast<uint32_t> (_numberedCycle
+                    * MidiBeatClock303::ticksPerBeat);
+            ++_numberedNextTick;
+            cursor = at + 1;
+        }
+    }
+
     // =========================================================================
     // ── Core tick dispatcher (96-PPQN resolution) ────────────────────────────
     // =========================================================================
@@ -1172,7 +1412,7 @@ private:
     // ── onStep — fires once per 16th-note step (every 24 ticks) ──────────────
     void onStep (uint32_t stepTick, double sampleOffset, double onsetFrac)
     {
-        const uint8_t stepLen = _chain.count > 0 ? SEQ303_STEP_MAX : _data.stepLength;
+        const uint8_t stepLen = _chain.count > 0 ? PatternText303::stepsPerRow : _data.stepLength;
         const auto* steps = chainSteps (stepTick);
 
         // Reverse playback runs last step to first
@@ -1510,14 +1750,14 @@ private:
 
     /** Send Note Off for all active stack entries, then clear the stack.
      *  Safe to call from either thread. */
-    void clearStackInternal (bool sendNoteOffs)
+    void clearStackInternal (bool sendNoteOffs, int sampleOffset = 0)
     {
         bool sentAny = false;
         for (int i = 0; i < _queueCount; ++i)
         {
             if (sendNoteOffs && _queue[i].ev.type == Acid303EventType::NoteOff)
             {
-                emit ({ Acid303EventType::NoteOff, _queue[i].ev.note, 0, 0 });
+                emit ({ Acid303EventType::NoteOff, _queue[i].ev.note, 0, sampleOffset });
                 sentAny = true;
             }
         }
@@ -1528,7 +1768,7 @@ private:
             {
                 if (sendNoteOffs)
                 {
-                    emit ({ Acid303EventType::NoteOff, _stack[i].note, 0, 0 });
+                    emit ({ Acid303EventType::NoteOff, _stack[i].note, 0, sampleOffset });
                     sentAny = true;
                 }
                 _stack[i].length = -1;
@@ -1543,14 +1783,13 @@ private:
 
     struct Chain
     {
-        std::array<Steps, kMaxChainSlots> steps {};
+        std::array<std::array<StepData303, PatternText303::stepsPerRow>, kMaxChainSlots> steps {};
         int count { 0 };
         float bpm { 120.0f };
     };
 
     static void decodeTextSteps (const PatternText303::Steps& pattern, StepData303* output)
     {
-        static_assert (SEQ303_STEP_MAX == PatternText303::Steps {}.size());
         for (std::size_t i = 0; i < pattern.size(); ++i)
         {
             const auto& input = pattern[i];
@@ -1594,7 +1833,7 @@ private:
     {
         if (_chain.count == 0)
             return _data.step;
-        const auto slot = (stepTick / SEQ303_STEP_MAX) % static_cast<uint32_t> (_chain.count);
+        const auto slot = (stepTick / PatternText303::stepsPerRow) % static_cast<uint32_t> (_chain.count);
         const auto& steps = _chain.steps[slot];
         if (_chainViewIndex != static_cast<int> (slot))
         {
@@ -1602,7 +1841,6 @@ private:
             if (lock.isLocked() && ! _cancelChain.load (std::memory_order_acquire))
             {
                 std::copy (steps.begin(), steps.end(), _data.step);
-                _data.stepLength = SEQ303_STEP_MAX;
                 _chainViewIndex = static_cast<int> (slot);
             }
         }
@@ -1819,6 +2057,24 @@ private:
     bool                   _swingRelatch { true };  // audio thread: latch swing on the next tick
     double                 _tickSamples { 0.0 };    // audio thread: samples per tick of the active clock
     int64_t                _lastMidiClock { -1 };   // absolute sample of the last MIDI clock
+    uint32_t               _midiPulse { 0 };
+    bool                   _midiPhaseKnown { false };
+    std::atomic<bool>      _midiJoinPending { false };
+    std::atomic<bool>      _numberedSync { false };
+    std::atomic<bool>      _numberedLocked { false };
+    bool                   _wasNumbered { false };
+    MidiBeatClock303       _numberedClock;
+    bool                   _numberedStart { false };
+    int64_t                _numberedNextTick { -1 };
+    int64_t                _correctionAt { -1 }, _correctionTarget { 0 };
+    int                    _correctionSteps { 0 }, _correctionBeat { 0 }, _correctionCycle { 0 };
+    int64_t                _numberedMarkerPulse { -1 };
+    int64_t                _numberedMarkerTime { -1 };
+    int64_t                _numberedRenderedThrough { 0 };
+    int                    _numberedMarker { 0 };
+    int                    _numberedMarkerCycle { 0 };
+    int                    _numberedLastBeat { 0 };
+    int                    _numberedCycle { 0 };
     int64_t                _blockStart { 0 };
     int                    _blockLength { 0 };
     QueuedEvent            _queue[kQueueSize] {};

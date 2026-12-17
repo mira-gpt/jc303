@@ -3,6 +3,8 @@
 // At 120 bpm one 16th-note step is 6000 samples and one 96-PPQN tick is 250.
 #include <JuceHeader.h>
 #include "AcidSequencer303.h"
+#include "../src/gui/shared/SeqNoteKeys.h"
+#include "../src/sequencer/MidiInputStatus303.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -80,10 +82,10 @@ static void testTextPattern()
     r.step (0, 40, true, true);
     r.seq.setTrackLength (4);
     CHECK (r.seq.loadTextPattern ("C#4000-0000-0000-0000"));
-    CHECK (r.seq.getTrackLength() == 16);
+    CHECK (r.seq.getTrackLength() == 64);
     CHECK (r.seq.stepOn (0) && r.seq.getRawNote (0) == 73);
     CHECK (! r.seq.accentOn (0) && ! r.seq.slideOn (0));
-    for (int step = 1; step < 16; ++step)
+    for (int step = 1; step < 64; ++step)
         CHECK (! r.seq.stepOn (step));
     CHECK (! r.seq.loadTextPattern ("C#4!!"));
     CHECK (! r.seq.loadTextPattern ("C#4000-0000-0000-000B9"));
@@ -91,11 +93,281 @@ static void testTextPattern()
     CHECK (r.seq.getRawNote (0) == 73);
     CHECK (! r.seq.isRunning());
     r.seq.start();
-    r.run (16 * kStep * 2);
+    r.run (64 * kStep * 2);
     const auto ons = r.ons();
-    CHECK (ons.size() >= 2 && ons[0].note == 73 && ons[1].at - ons[0].at == 16 * kStep);
+    CHECK (ons.size() >= 2 && ons[0].note == 73 && ons[1].at - ons[0].at == 64 * kStep);
     CHECK (r.seq.loadTextPattern ("0000-0000-0000-0000"));
     CHECK (! r.seq.stepOn (0) && r.seq.isRunning());
+}
+
+static void testClearPatternSlot()
+{
+    Rig r;
+    CHECK (r.seq.loadTextRow (1, "C1"));
+    CHECK (r.seq.loadTextRow (2, "YD1!~ E1"));
+    CHECK (r.seq.loadTextRow (3, "F1"));
+    CHECK (r.seq.loadTextRow (8, "G1"));
+    r.seq.setTrackLength (48);
+    r.seq.start();
+    r.seq.clearPatternSlot (1);
+    CHECK (r.seq.isRunning() && r.seq.getTrackLength() == 48);
+    CHECK (r.seq.stepOn (0) && r.seq.stepOn (32) && r.seq.stepOn (112));
+    for (int step = 16; step < 32; ++step)
+        CHECK (! r.seq.stepOn (step) && ! r.seq.accentOn (step));
+    TrackData303 data;
+    r.seq.copyTrackData (data);
+    CHECK (data.step[16].voice.waveform == PatternText303::Waveform::Panel);
+    CHECK (data.step[16].voice.drive == PatternText303::Drive::Panel);
+    CHECK (r.seq.undo());
+    CHECK (r.seq.stepOn (16) && r.seq.accentOn (16) && r.seq.stepOn (17));
+}
+
+static void testPatternRowsAndMidiBarJoin()
+{
+    Rig r;
+    CHECK (r.seq.loadTextRow (1, "C1"));
+    CHECK (r.seq.loadTextRow (2, "D1"));
+    CHECK (r.seq.loadTextRow (3, "E1"));
+    CHECK (r.seq.loadTextRow (4, "F1"));
+    CHECK (r.seq.loadTextRow (8, "A1"));
+    CHECK (! r.seq.loadTextRow (9, "A1"));
+    CHECK (! r.seq.loadTextRow (4, "D1!!"));
+    CHECK (r.seq.getTrackLength() == 64 && r.seq.getRawNote (0) == 36);
+    CHECK (r.seq.getRawNote (16) == 38 && r.seq.getRawNote (32) == 40
+           && r.seq.getRawNote (48) == 41 && ! r.seq.stepOn (63)
+           && r.seq.getRawNote (112) == 45);
+    r.seq.setSyncMode (AcidSequencer303::SyncMode::MidiClock);
+    constexpr int kClock = 1000;
+    for (int pulse = 0; pulse <= 384; ++pulse)
+    {
+        juce::MidiBuffer mb;
+        if (pulse == 0) mb.addEvent (juce::MidiMessage::midiStart(), 0);
+        if (pulse == 10) r.seq.stop();
+        if (pulse == 50) r.seq.joinOnMidiBar();
+        mb.addEvent (juce::MidiMessage::midiClock(), 0);
+        r.seq.processBlock (mb, kClock, false, 0.0, 120.0);
+        r.pos += kClock;
+        if (pulse == 95) CHECK (! r.seq.isRunning());
+    }
+    const auto ons = r.ons();
+    CHECK (ons.size() == 5);
+    if (ons.size() == 5)
+        for (int row = 0; row <= 4; ++row)
+            CHECK (ons[row].at == row * 96 * kClock);
+    CHECK (ons.size() < 2 || ons[1].note == 38);
+}
+
+static void testNumberedMidiSync()
+{
+    Rig r;
+    r.seq.setTrackLength (64);
+    for (int step = 0; step < 64; ++step)
+        r.step (step, 36 + step);
+    r.seq.setNumberedSync (true);
+
+    constexpr int block = 137;
+    constexpr int pulseSamples = 1000; // 120 BPM at 48 kHz
+    const auto feed = [&] (int start, int beats, int firstBeat)
+    {
+        int pulse = 0;
+        const auto jitter = [] (int p)
+        {
+            if (p % 24 == 0 && p != 0)
+                return 160; // the beat marker and its F8 arrive over 3 ms late
+            return p == 0 ? 0 : (p % 7 - 3) * 25;
+        };
+        while (r.pos < start + beats * 24000 + block)
+        {
+            juce::MidiBuffer midi;
+            while (pulse < beats * 24)
+            {
+                const int at = start + pulse * pulseSamples + jitter (pulse);
+                if (at >= r.pos + block)
+                    break;
+                CHECK (at >= r.pos);
+                const auto offset = static_cast<int> (at - r.pos);
+                if (pulse % 24 == 0)
+                {
+                    const auto beat = static_cast<uint8_t> ((firstBeat - 1 + pulse / 24) % 16 + 1);
+                    const uint8_t marker[] {0xf0, 0x7d, 0x4d, 0x31, beat, 16, 0xf7};
+                    midi.addEvent (marker, sizeof (marker), offset);
+                }
+                if (pulse != 58) // one missing Clock pulse while locked
+                    midi.addEvent (juce::MidiMessage::midiClock(), offset);
+                ++pulse;
+            }
+            r.seq.processBlock (midi, block, false, 0.0, 120.0);
+            r.pos += block;
+        }
+    };
+
+    feed (1000, 15, 5);
+    CHECK (r.seq.isNumberedSyncLocked());
+    const auto notes = r.ons();
+    CHECK (notes.size() >= 56);
+    for (std::size_t i = 0; i < 56 && i < notes.size(); ++i)
+    {
+        CHECK (notes[i].note == 36 + static_cast<int> ((20 + i) % 64));
+        CHECK (std::abs (notes[i].at - (25000 + static_cast<long> (i) * 6000)) < 100);
+    }
+
+    r.run (50000);
+    CHECK (! r.seq.isNumberedSyncLocked() && ! r.seq.isRunning());
+    const auto beforeResume = r.ons().size();
+    const auto restart = static_cast<int> (r.pos) + 1000;
+    feed (restart, 3, 8);
+    const auto resumed = r.ons();
+    CHECK (r.seq.isNumberedSyncLocked() && resumed.size() > beforeResume);
+    if (resumed.size() > beforeResume)
+    {
+        CHECK (resumed[beforeResume].note == 36 + 32);
+        CHECK (std::abs (resumed[beforeResume].at - (restart + 24000)) < 100);
+    }
+
+    juce::MidiBuffer stop;
+    stop.addEvent (juce::MidiMessage::midiStop(), 10);
+    r.seq.processBlock (stop, block, false, 0.0, 120.0);
+    CHECK (r.seq.getNumberedSync() && ! r.seq.isNumberedSyncLocked() && ! r.seq.isRunning());
+    juce::MidiBuffer mark;
+    const uint8_t one[] {0xf0, 0x7d, 0x4d, 0x31, 1, 16, 0xf7};
+    mark.addEvent (juce::MidiMessage::midiStart(), 11);
+    mark.addEvent (one, sizeof (one), 11);
+    mark.addEvent (juce::MidiMessage::midiClock(), 11);
+    for (int click = 0; click < 2; ++click)
+    {
+        const auto count = r.ons().size();
+        r.seq.processBlock (mark, block, false, 0.0, 120.0);
+        CHECK (r.seq.isNumberedSyncLocked() && r.seq.isRunning());
+        CHECK (r.ons().size() == count + 1);
+        CHECK (r.ons().back().note == 36 && r.ons().back().at == r.pos + 11);
+        r.pos += block;
+    }
+}
+
+static void testComputerNotes()
+{
+    constexpr char32_t layout[] = U"YXCVBNM,.-QWERTZUIOP\u00dc+";
+    constexpr int notes[] { 0, 2, 4, 5, 7, 9, 11, 12, 14, 16,
+                            12, 14, 16, 17, 19, 21, 23, 24, 26, 28, 29, 31 };
+    static_assert (SeqNoteKeys::keys.size() == std::size (notes));
+    for (std::size_t i = 0; i < SeqNoteKeys::keys.size(); ++i)
+    {
+        CHECK (SeqNoteKeys::keys[i] == static_cast<int> (layout[i]));
+        CHECK (SeqNoteKeys::offset (i) == notes[i]);
+    }
+    for (int n = 24; n <= 127; ++n)
+    {
+        const int next = SeqNoteKeys::cycle (n);
+        CHECK (next % 12 == n % 12);
+        CHECK (next == n + 12 || (n > 115 && next >= 24 && next < 36));
+        CHECK (next <= 127);
+    }
+}
+
+static void testNumberedHoldover()
+{
+    Rig r;
+    r.seq.setTrackLength (64);
+    for (int step = 0; step < 64; ++step)
+        r.step (step, 36 + step);
+    r.seq.setNumberedSync (true);
+
+    // 128 BPM at 48 kHz: two pulses per 1875 samples.
+    for (int p = 0; p < 24 * 12; p += 2)
+    {
+        juce::MidiBuffer midi;
+        if (p == 0)
+            midi.addEvent (juce::MidiMessage::midiStart(), 0);
+        const int beat = p / 24;
+        if (p % 24 == 0 && (beat < 3 || beat > 5))
+        {
+            const uint8_t marker[] {0xf0, 0x7d, 0x4d, 0x31,
+                static_cast<uint8_t> (beat + 1 + (beat >= 7 ? 1 : 0)), 16, 0xf7};
+            midi.addEvent (marker, sizeof (marker), 0);
+        }
+        if (p < 30 || p >= 40)
+        {
+            midi.addEvent (juce::MidiMessage::midiClock(), 0);
+            midi.addEvent (juce::MidiMessage::midiClock(), 938);
+        }
+        r.seq.processBlock (midi, 1875, false, 0.0, 128.0);
+        r.pos += 1875;
+        CHECK (r.seq.isNumberedSyncLocked() && r.seq.isRunning());
+    }
+    const auto notes = r.ons();
+    CHECK (notes.size() >= 48);
+    for (int i = 0; i < 48 && i < static_cast<int> (notes.size()); ++i)
+    {
+        CHECK (std::abs (notes[i].at - i * 5625L) < 60);
+        CHECK (notes[i].note == 36 + i + (i >= 32 ? 4 : 0));
+    }
+    // Real clock loss must still silence the sequencer.
+    r.run (15000);
+    CHECK (! r.seq.isNumberedSyncLocked() && ! r.seq.isRunning());
+}
+
+static void testNumberedMarkerRecovery()
+{
+    Rig r;
+    r.seq.setTrackLength (16);
+    r.seq.setNumberedSync (true);
+    for (int step = 0; step < 16; ++step)
+        r.step (step, 36 + step);
+    for (int p = 0; p < 240; ++p)
+    {
+        juce::MidiBuffer midi;
+        if (p == 0)
+            midi.addEvent (juce::MidiMessage::midiStart(), 0);
+        // Beat 3 is a pulse late, then the original numbering resumes.
+        if ((p % 24 == 0 && p != 48 && p <= 120) || p == 49)
+        {
+            const uint8_t marker[] {0xf0, 0x7d, 0x4d, 0x31,
+                static_cast<uint8_t> (p / 24 + 1), 16, 0xf7};
+            midi.addEvent (marker, sizeof (marker), 0);
+        }
+        midi.addEvent (juce::MidiMessage::midiClock(), 0);
+        r.seq.processBlock (midi, 1000, false, 0.0, 120.0);
+        r.pos += 1000;
+        if (p < 216)
+            CHECK (r.seq.isNumberedSyncLocked() && r.seq.isRunning());
+    }
+    CHECK (! r.seq.isNumberedSyncLocked() && ! r.seq.isRunning());
+    const auto notes = r.ons();
+    CHECK (notes.size() >= 36);
+    for (int i = 0; i < 36 && i < static_cast<int> (notes.size()); ++i)
+    {
+        CHECK (notes[i].note == 36 + i % 16);
+        CHECK (std::abs (notes[i].at - i * 6000L) <= 1000);
+    }
+}
+
+static void testMidiBeatPllTempoChange()
+{
+    MidiBeatClock303 pll;
+    for (int pulse = 0; pulse < 96; ++pulse)
+        CHECK (pll.receive (pulse * 1000, 48000.0));
+    for (int pulse = 96; pulse < 144; ++pulse)
+        CHECK (pll.receive (95000 + (pulse - 95) * 900, 48000.0));
+    CHECK (pll.pulse() == 143);
+    CHECK (std::abs (pll.sampleAt (144) - (95000 + 49 * 900)) < 48);
+}
+
+static void testLoopLengthDoesNotDiscardSavedSlots()
+{
+    Rig r;
+    r.seq.setTrackLength (32);
+    CHECK (r.seq.loadTextRow (1, "C1"));
+    CHECK (r.seq.loadTextRow (2, "D1"));
+    CHECK (r.seq.loadTextRow (3, "E1"));
+    CHECK (r.seq.loadTextRow (8, "F1"));
+    CHECK (r.seq.getTrackLength() == 32);
+    r.seq.start();
+    r.run (40 * kStep);
+    const auto ons = r.ons();
+    CHECK (ons.size() == 3);
+    if (ons.size() == 3)
+        CHECK (ons[0].note == 36 && ons[1].note == 38 && ons[2].note == 36);
+    CHECK (r.seq.getRawNote (32) == 40 && r.seq.getRawNote (112) == 41);
 }
 
 static void testTextPatternVoice()
@@ -1131,9 +1403,57 @@ static void testFlaggedTiedSectionMirrorsIndicatorInReverse()
     CHECK (r.seq.getCurrentStep() == 2);
 }
 
+static void testMidiInputStatus()
+{
+    MidiInputStatus303 status;
+    for (int tick = 0; tick <= 24; ++tick)
+        status.clockSample (tick * 1000 + (tick % 2) * 25, 48000);
+    CHECK (status.tempo() == 120.f);
+    for (int tick = 1; tick <= 24; ++tick)
+        status.clockSample (24000 + tick * 800, 48000);
+    CHECK (status.tempo() == 150.f);
+    status.clockSample (96000, 48000);
+    CHECK (status.tempo() == 0.f);
+    status.reset();
+    CHECK (! status.lights(0).clock && ! status.lights(0).start && ! status.lights(0).downbeat);
+    for (int tick = 0; tick < 100; ++tick)
+        status.receive (MidiInputStatus303::clockByte, tick * 20);
+    CHECK (status.lights(1980).clock && ! status.lights(1980).downbeat);
+
+    status.receive (MidiInputStatus303::startByte, 2000);
+    CHECK (status.lights(2000).start && status.lights(2000).downbeat);
+    for (int tick = 0; tick < 96; ++tick)
+        status.receive (MidiInputStatus303::clockByte, 2000 + tick * 20);
+    CHECK (status.lights(3900).clock && ! status.lights(3900).downbeat);
+    status.receive (MidiInputStatus303::clockByte, 3920);
+    CHECK (! status.lights(3920).start && status.lights(3920).downbeat);
+
+    status.receive (MidiInputStatus303::stopByte, 3930);
+    for (int tick = 0; tick < 96; ++tick)
+        status.receive (MidiInputStatus303::clockByte, 3940 + tick * 20);
+    CHECK (status.lights(5840).clock && ! status.lights(5840).downbeat);
+    CHECK (! status.lights(6840).clock);
+
+    status.receive (MidiInputStatus303::startByte, 7000);
+    for (int tick = 0; tick < 97; ++tick)
+        status.receive (MidiInputStatus303::clockByte, 8200 + tick * 20);
+    CHECK (status.lights(10120).clock && ! status.lights(10120).downbeat);
+    status.reset();
+    CHECK (! status.lights(10120).clock);
+}
+
 int main()
 {
+    testMidiInputStatus();
     testTextPattern();
+    testClearPatternSlot();
+    testPatternRowsAndMidiBarJoin();
+    testNumberedMidiSync();
+    testNumberedHoldover();
+    testComputerNotes();
+    testNumberedMarkerRecovery();
+    testMidiBeatPllTempoChange();
+    testLoopLengthDoesNotDiscardSavedSlots();
     testTextPatternVoice();
     testTextChain();
     testStepSpacingAndGate();

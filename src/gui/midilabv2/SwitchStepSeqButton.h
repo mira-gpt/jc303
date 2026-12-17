@@ -39,6 +39,7 @@ public:
     // Shift-click runs onShiftClick instead of toggling; the lit frame shows red
     // while the secondary state is set.
     std::function<void()> onShiftClick;
+    std::function<void()> onRightPress;
     void setSecondary(bool on)
     {
         if (secondary == on) return;
@@ -78,6 +79,11 @@ public:
     {
         if (buttonMode == Mode::Press)
         {
+            if (event.mods.isPopupMenu() && onRightPress != nullptr)
+            {
+                onRightPress();
+                return;
+            }
             pressed = true;
             repaint();
             if (onPress != nullptr)

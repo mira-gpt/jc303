@@ -25,7 +25,7 @@ The overdrive is based on the GuitarML neural amp modeller and its Chowdhury-DSP
 - **TB-303 engine** with the original Open303 voice, plus `Alpha Juno` and `Phaseshaper` oscillator models.
 - **Eight filter models**: the TeeBee, Spicy, MissBehave, JuneBug, Wasabi, Hornet, SemiSweet and Oddity ladders/state-variable filters.
 - **Four-slot modulation matrix**, each slot with its own source, destination and bipolar amount, plus a full LFO.
-- **Built-in 16-step acid sequencer** with accent, slide, tie, mute, hammer and per-step reverse.
+- **Eight 16-step pattern slots** with accent, slide, tie, mute, hammer and per-step reverse.
 - **Overdrive** with modelled drive pedals/amps, separate drive and dry/wet, and pre-VCA routing.
 - **Assignable mod knobs**, JSON presets and preset banks, and AnaMark `.tun` microtuning.
 
@@ -219,7 +219,7 @@ The overdrive is a neural model of a drive pedal or amp, fed by the 303:
 
 ## Step Sequencer
 
-JC303 ships with a full acid step sequencer ported from [Aciduino V2](https://midilab.co/aciduino). It is a 16-step monophonic sequencer clocked sample-accurately from the audio thread, playing the built-in 303 engine and sending MIDI out to the host. Note length is the authentic 303 half-step (50%) gate, and slide/tie bridge correctly from the last step back to the first. The sequencer panel and manual below target the `midilabv2` GUI theme.
+JC303 ships with a monophonic acid sequencer ported from [Aciduino V2](https://midilab.co/aciduino). It stores eight 16-step patterns and plays the first **LoopLen** slots in order. Note length uses the 303 half-step (50%) gate, and slide/tie can bridge slot and loop boundaries. The panel described here uses the `midilabv2` theme.
 
 ### Layout
 
@@ -244,8 +244,8 @@ Below the grid are the transport buttons (`PLAY/STOP`, `REC`, `REST`, `CLEAR`, `
 
 ### Editing steps
 
-- **Left-click a step LED** to select the step to edit. Clicking a step at or beyond the active pattern length snaps the selection to the last active step.
-- **Note/rest toggle**: each step is a note by default; toggle it off to make it a rest, on to re-activate it.
+- **Left-click a step LED** to select a step in the displayed pattern slot.
+- **Note/rest toggle**: turning a note on also selects it for pitch editing, including when you Shift-click a rest.
 - **Accent / Slide / Tie** are per-step toggles. A tie carries the previous note over, and handles wrap-around from the last step to the first.
 - The keyboard always shows the note of the selected step.
 
@@ -268,12 +268,21 @@ A blue accent toggle is a mute; a blue slide toggle is a hammer. Shift-clicking 
 
 ### Setting the pattern length
 
-- **Right-click any step LED** to set the pattern length from 1 to 16 (the clicked step becomes the last step of the pattern). Steps beyond the length are kept but stay silent.
-- Length can also be set with the `Length` item in the `SEQ` menu page.
+- **LoopLen** sets the number of patterns to play, from 1 through 8. At 4, playback loops through slots 1–4 and keeps slots 5–8 stored.
+- **Follow** shows the currently playing slot. Select any slot to edit it; selecting while playing turns Follow off so the editor stays on that slot.
+- With a running MIDI clock anchored by MIDI Start, local Play joins at the next bar without restarting the other instruments.
+
+With **Clock: Internal**, left-click the BPM readout in the status bar to add 1 BPM or right-click to subtract 1 BPM (20–300). The readout is not editable when following MIDI or the host.
 
 ### Seq keyboard
 
 - **Click a key** to set the note of the selected step.
+- **Computer keyboard (German layout)**: `Y X C V B N M , . -` play
+  `C D E F G A B C D E` (B natural = German H). One octave higher,
+  `Q W E R T Z U I O P Ü +` play `C D E F G A B C D E F G`.
+  Keys above MIDI 127 are ignored. With `REC` on, each press enters one note and
+  advances one step; holding a key does not repeat it.
+- **Right-click the piano** to raise the selected note one octave, wrapping to its lowest octave at the MIDI limit. This does not advance the record cursor.
 - **Mouse wheel over the keyboard** transposes the note of the selected step by one octave per notch (the octave of the keyboard follows the note).
 - In record mode the rec cursor is the target for both actions.
 
@@ -283,12 +292,17 @@ Turn `REC` on to enter serial (step-by-step) entry. The record cursor starts at 
 
 - **Keyboard**: press a key to record its note and advance. Existing accent/slide/tie flags on the step are kept.
 - **External MIDI**: velocity **100 or above** records the step with accent; striking a second note while one is still held records a slide (legato); tapping the sustain pedal (CC64, 127 on) records a rest.
+- **Standalone MIDI routing**: keep MIDI output off or use a different port
+  from MIDI input. If both use the same MIDI Through port, the sequencer can
+  record its own notes back into the pattern while `REC` is armed.
 - **`REST` button**: in record mode it records a rest and advances the cursor; outside record mode it turns the selected step into a rest and moves the selection to the next step.
-- **`CLEAR` button** resets the whole track to rests (all accents, slides and ties removed).
+- **`CLEAR`** empties the displayed 16-step pattern, including when **Follow**
+  is on. Right-click **CLEAR** to empty every slot. Neither action changes
+  LoopLen, and both can be undone.
 
 ### Generative
 
-The `gen` button generates a random pattern across all 16 steps using:
+The `gen` button regenerates all stored steps using:
 
 | Knob | Range (default) | Meaning |
 |--|--|--|
@@ -308,7 +322,7 @@ Hold a modifier while clicking `gen` to keep part of the current pattern:
 | `Shift` + `gen` | New pitches, same rhythm |
 | `Alt` + `gen` | New rhythm, same pitches |
 
-The sequencer is briefly muted while a pattern is generated so no stray notes play. Generating keeps the pattern length intact but overwrites the steps within it.
+The sequencer is briefly muted while generating. The loop length stays the same, but generation overwrites the pattern slots, including those outside the loop.
 
 **Undo/redo** covers `gen`, `CLEAR` and the other pattern-changing actions: `Ctrl/Cmd+Z` undoes, `Shift+Ctrl/Cmd+Z` redoes, and the `SEQ` page has an `Undo` row.
 
@@ -319,19 +333,21 @@ The sequencer is briefly muted while a pattern is generated so no stray notes pl
 - Incoming MIDI notes always play through the engine, in every `Sync Mode` and whether or not the sequencer is running, so you can play keys while the sequence steps. The engine is monophonic: a key takes the voice and the next sequence step takes it back.
 - In a plugin the default `Sync Mode` is `Host`; the standalone app defaults to `Internal`. These are only startup defaults — a saved project restores its own setting.
 - An incoming **MIDI Start** while the sequencer is parked switches `Sync Mode` to `Midi Clock`, so it follows the external clock from then on. The `Start Mode` still decides whether that Start begins playback.
+- **Sync** in the MIDI status bar follows numbered beats from the Mixxx Deck MIDI Clock mapping. For a four-pattern JC303 loop, set Mixxx to 16 beats. **Waiting** means the 303 has not yet joined; **Locked** means it joined on a predicted beat boundary. You can enable it mid-track; it does not send anything back to Mixxx or require a new MIDI Start. It smooths pulse timing on the audio sample clock, bridges clock gaps of about half a beat and follows corrections to the beat number at the next beat without stopping. It returns to Waiting after a longer gap, after four beats without numbered markers, or immediately on MIDI Stop. Turning Sync off returns to the selected clock mode.
+- In the standalone app, click **Clock: MIDI** to switch to **Clock: Internal** and use Play/Stop without Mixxx. Incoming MIDI Start cannot take over while Internal is selected with this button. Click again to return to MIDI and restore numbered Sync if it was previously enabled.
 
 The `SEQ` page in the LCD exposes:
 
 | Row | Meaning |
 |--|--|
-| `Length` | Pattern length, 1–16 |
+| `Length` | Advanced step length, 1–128; use LoopLen for whole 16-step slots |
 | `Tempo` | Internal BPM, 20–300; active only in `Internal` sync mode |
 | `Sync Mode` | `Internal` (free-running at Tempo), `Host` (follows the DAW transport position and tempo), or `Midi Clock` (follows external MIDI Start/Stop/Clock messages) |
 | `Start Mode` | `Transport` (starts on host transport or MIDI Start) or `Note Trigger` (starts automatically on the first incoming note, even while stopped) |
 | `Transpose` | Semitone offset, -24 to +24; rewrites the stored notes, stopping where a note would leave the MIDI range |
-| `Shift` | Moves the steps earlier, 0–15; wraps at the pattern length |
-| `Pitch Rot` | Rotates the pitches through the note steps, 0–15; rests and flags stay on their steps. Wraps at the pattern length |
-| `Pitch Len` | `Off` or 1–16: the note steps cycle through the first N pitches across bars (polymeter) |
+| `Shift` | Moves the steps earlier, 0–127; wraps at the pattern length |
+| `Pitch Rot` | Rotates the pitches through the note steps, 0–127; rests and flags stay on their steps. Wraps at the pattern length |
+| `Pitch Len` | `Off` or 1–128: the note steps cycle through the first N pitches across bars (polymeter) |
 | `Swing` | MPC-style swing, 50–75%; off-beat 16ths land later in the 8th-note pair |
 | `CPU Timing` | Adds the TB-303 CPU's interrupt timing and gate jitter; only active while `MOD` is on |
 | `Undo` | Undo the last pattern change |

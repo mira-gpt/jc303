@@ -1,5 +1,10 @@
 #include "Gui.h"
 
+namespace
+{
+constexpr auto& computerNoteKeys = SeqNoteKeys::keys;
+}
+
 //==============================================================================
 JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
     : AudioProcessorEditor (&p), processorRef (p), valueTreeState (vts)
@@ -186,8 +191,61 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
 
     selectMenu(0);   // default menu page: the Presets page; after the callback is set so the knob syncs
 
+    for (int slot = 0; slot < PatternText303::rowCount; ++slot)
+    {
+        auto& button = patternSlots[slot];
+        button.setButtonText (juce::String (slot + 1));
+        button.setWantsKeyboardFocus (false);
+        addAndMakeVisible (button);
+        button.onClick = [this, slot]
+        {
+            if (processorRef.getSequencer().isRunning())
+                followSlot.setToggleState (false, juce::dontSendNotification);
+            showPatternSlot (slot);
+        };
+    }
+    followSlot.setToggleState (true, juce::dontSendNotification);
+    followSlot.setWantsKeyboardFocus (false);
+    addAndMakeVisible (followSlot);
+    loopLabel.setText ("LoopLen", juce::dontSendNotification);
+    loopLabel.setColour (juce::Label::textColourId, juce::Colours::black);
+    addAndMakeVisible (loopLabel);
+    loopLength.setSliderStyle (juce::Slider::IncDecButtons);
+    loopLength.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 34, 20);
+    loopLength.setRange (1, PatternText303::rowCount, 1);
+    loopLength.setTooltip ("Number of stored 16-step patterns to play starting at slot 1");
+    loopLength.onValueChange = [this]
+    {
+        if (auto* param = valueTreeState.getParameter ("seqLength"))
+        {
+            const auto steps = static_cast<float> (loopLength.getValue() * PatternText303::stepsPerRow);
+            param->beginChangeGesture();
+            param->setValueNotifyingHost (param->convertTo0to1 (steps));
+            param->endChangeGesture();
+        }
+    };
+    addAndMakeVisible (loopLength);
+    numberedSync.setClickingTogglesState (true);
+    numberedSync.setWantsKeyboardFocus (false);
+    numberedSync.setTooltip ("Follow Mixxx's numbered MIDI beats. "
+                             "Waits for the beat marker, then joins on the next beat.");
+    numberedSync.onClick = [this]
+    {
+        processorRef.getSequencer().setNumberedSync (numberedSync.getToggleState());
+    };
+    addAndMakeVisible (numberedSync);
+    quickClock.setWantsKeyboardFocus (false);
+    quickClock.setTooltip ("Switch between MIDI and the internal clock. Internal gives local Play/Stop.");
+    quickClock.onClick = [this]
+    {
+        processorRef.setQuickClockInternal (processorRef.getSequencer().getSyncMode()
+                                            != AcidSequencer303::SyncMode::Internal);
+    };
+    if (processorRef.wrapperType == juce::AudioProcessor::wrapperType_Standalone)
+        addAndMakeVisible (quickClock);
+
     // sequencer step toggles (note/rest editing) and click-to-select display LEDs
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < SEQ303_STEP_MAX; ++i)
     {
         addAndMakeVisible(seqStepButtons[i] = createSwitch());
         addAndMakeVisible(stepSelectors[i] = new SequencerStepSelector());
@@ -198,7 +256,7 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
         juce::Font noteFont(juce::Typeface::createSystemTypefaceFor(BinaryData::PressStart2PRegular_ttf,
                                                                     BinaryData::PressStart2PRegular_ttfSize));
         noteFont.setHeight(9.0f);
-        for (int i = 0; i < 16; ++i)
+        for (int i = 0; i < SEQ303_STEP_MAX; ++i)
         {
             auto* lbl = new StepNoteLabel();
             seqStepNoteLabels[i] = lbl;
@@ -213,34 +271,14 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
 
     // per-step accent and slide/tie micro toggles (small sequencer-button art),
     // one stacked column below each note button, in that order (top to bottom)
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < SEQ303_STEP_MAX; ++i)
     {
         addAndMakeVisible(seqAccentButtons[i] = new SequencerStepSelector());
         addAndMakeVisible(seqSlideButtons[i] = new SequencerStepSelector());
     }
 
-    // row labels for the accent and slide/tie micro toggles (right-aligned, 4px left of each row)
-    {
-        const char* texts[4] = { "step", "rest", "accent", "slide" };
-        juce::Label** labels[4] = { &seqStepLabel, &seqRestLabel, &seqAccentLabel, &seqSlideLabel };
-        for (int r = 0; r < 4; ++r)
-        {
-            auto* lbl = new StepNoteLabel();
-            *labels[r] = lbl;
-            addAndMakeVisible(lbl);
-            lbl->setText(texts[r], juce::dontSendNotification);
-            lbl->setJustificationType(juce::Justification::centredRight);
-            lbl->setFont(juce::Font(12.0f));
-            lbl->setMinimumHorizontalScale(0.5f);
-            lbl->setColour(juce::Label::textColourId, juce::Colours::black);
-            lbl->setColour(juce::Label::backgroundColourId, juce::Colours::transparentBlack);
-            lbl->setEditable(false);
-            lbl->setInterceptsMouseClicks(false, false);
-        }
-    }
-
     // wire step toggles to sequencer note state (write-through on user toggle)
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < SEQ303_STEP_MAX; ++i)
     {
         const int step = i;
         seqStepButtons[i]->onClick = [this, step]
@@ -250,6 +288,8 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
             seq.setRest(step, !on);
             if (! on)
                 seq.setReverse(step, false);   // a rest has no reverse state
+            else
+                selectStepFromSelector (step);
         };
         // shift-click toggles the step's reverse flag (turning the note on if it was a rest)
         seqStepButtons[i]->onShiftClick = [this, step]
@@ -263,6 +303,7 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
             {
                 seq.setRest(step, false);
                 seq.setReverse(step, true);
+                selectStepFromSelector (step);
             }
         };
         // micro toggles write their flag directly (button ON == feature active)
@@ -293,19 +334,10 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
         };
         // clicking an LED selects the step to edit
         stepSelectors[i]->onClick = [this, step] { selectStepFromSelector(step); };
-        // right-clicking an LED sets the pattern length (step 1..16 -> length 1..16)
-        stepSelectors[i]->onRightClick = [this, step]
-        {
-            if (auto* param = valueTreeState.getParameter("seqLength"))
-            {
-                param->beginChangeGesture();
-                param->setValueNotifyingHost(param->getNormalisableRange().convertTo0to1(step + 1.0f));
-                param->endChangeGesture();
-            }
-        };
     }
 
     // rec on/off + rest entry (rec cursor also drives the keyboard in rec mode)
+    seqRecButton->setTooltip ("Record step by step\nComputer keys: Y X C V B N = C D E F G A");
     seqRecButton->onClick = [this]
     {
         auto& seq = processorRef.getSequencer();
@@ -322,7 +354,9 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
                                 : mods.isAltDown() ? JC303::SeqCommand::GenerateRhythm
                                                    : JC303::SeqCommand::Generate);
     };
-    seqClearButton->onPress = [this] { processorRef.seqCommand(JC303::SeqCommand::Clear); };
+    seqClearButton->setTooltip ("Clear the displayed pattern. Right-click to clear all patterns.");
+    seqClearButton->onPress = [this] { processorRef.requestClearPatternSlot (visibleSlot); };
+    seqClearButton->onRightPress = [this] { processorRef.seqCommand (JC303::SeqCommand::Clear); };
     // Play/Stop goes straight to the sequencer command channel instead of the
     // seqPlayState param latch: the sequencer may be started/stopped by the host
     // transport, MIDI clock or note-trigger, which leaves the param value stale
@@ -359,13 +393,15 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
         else
         {
             seq.setRest(selectedStep, true);
-            selectedStep = (selectedStep + 1) % seq.getTrackLength();
+            const int steps = PatternText303::stepsPerRow;
+            selectedStep = (selectedStep / steps) * steps + (selectedStep + 1) % steps;
             updateKeyboardForSelectedStep();
         }
     };
 
     // keyboard edits the note of the selected step (monophonic); in rec mode
     // every key press records at the rec cursor and advances to the next step
+    seqKeyboard->getKeyboardComponent().clearKeyMappings();
     seqKeyboard->onNoteOn = [this] (int midiNote, float velocity)
     {
         juce::ignoreUnused (velocity);
@@ -373,6 +409,7 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
         if (seq.isRecOn())
         {
             seq.recNoteKeepFlags(static_cast<uint8_t>(midiNote));
+            selectedStep = seq.getRecStep();
             updateKeyboardForSelectedStep();
         }
         else
@@ -390,6 +427,15 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
         const int note = seq.getRawNote (selectedStep);
         const int floor = std::min (static_cast<int> (SEQ303_NOTE_MIN), note);
         seq.setStepData (selectedStep, static_cast<uint8_t> (juce::jlimit (floor, 127, note + deltaSemitones)));
+        updateKeyboardForSelectedStep();
+    };
+
+    seqKeyboard->onCycleOctave = [this]
+    {
+        auto& seq = processorRef.getSequencer();
+        const int next = SeqNoteKeys::cycle (seq.getRawNote (selectedStep));
+        seq.setStepData (selectedStep, static_cast<uint8_t> (next));
+        seqKeyboard->setStartNote (next / 12 * 12);
         updateKeyboardForSelectedStep();
     };
 
@@ -434,7 +480,8 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
     // Make sure that before the constructor has finished, you've set the
     // editor's size to whatever you need it to be.
     setWantsKeyboardFocus(true);
-    setSize (930, 540);
+    setSize (930, panelHeight + statusHeight);
+    showPatternSlot (0);
     startTimer(30);
 }
 
@@ -464,6 +511,26 @@ bool JC303Editor::keyPressed (const juce::KeyPress& key)
         return true;
     }
 
+    const auto mods = key.getModifiers();
+    if (! mods.isCtrlDown() && ! mods.isCommandDown() && ! mods.isAltDown())
+    {
+        const auto ch = key.getTextCharacter() ? key.getTextCharacter() : (juce::juce_wchar) key.getKeyCode();
+        const int code = ch == 0xfc ? 0xdc : static_cast<int> (juce::CharacterFunctions::toUpperCase (ch));
+        for (size_t i = 0; i < computerNoteKeys.size(); ++i)
+        {
+            if (code != computerNoteKeys[i])
+                continue;
+            if (! computerNoteHeld[i])
+            {
+                computerNoteHeld[i] = true;
+                const int note = seqKeyboard->getStartNote() + SeqNoteKeys::offset (i);
+                if (note <= 127)
+                    seqKeyboard->onNoteOn (note, 0.75f);
+            }
+            return true;
+        }
+    }
+
     if (key != juce::KeyPress::spaceKey)
         return false;
 
@@ -475,23 +542,99 @@ bool JC303Editor::keyPressed (const juce::KeyPress& key)
     // Space drives the sequencer command channel, like the Play button: the
     // seqPlayState parameter can be stale when the host/note/MIDI started it.
     auto& seq = processorRef.getSequencer();
-    if (seq.isRunning())
+    if (seq.isRunning() || seq.isMidiJoinPending())
         processorRef.seqCommand (JC303::SeqCommand::Stop);
     else if (seq.getSyncMode() == AcidSequencer303::SyncMode::Internal || seq.getClockAlive())
         processorRef.seqCommand (JC303::SeqCommand::Play);
     return true;
 }
 
+bool JC303Editor::keyStateChanged (bool isKeyDown)
+{
+    if (! isKeyDown)
+        for (size_t i = 0; i < computerNoteKeys.size(); ++i)
+            if (! juce::KeyPress::isKeyCurrentlyDown (computerNoteKeys[i]))
+                computerNoteHeld[i] = false;
+    return false;
+}
+
+void JC303Editor::focusOfChildComponentChanged (FocusChangeType)
+{
+    if (! hasKeyboardFocus (true))
+        computerNoteHeld.fill (false);
+}
+
 //==============================================================================
 void JC303Editor::paint (juce::Graphics& g)
 {
+    auto content = getLocalBounds();
+    auto status = content.removeFromBottom (statusHeight);
+    const auto panel = content.withHeight (panelHeight);
     // opaque base layer
     juce::Image background = ImageCache::getFromMemory (BinaryData::jc303guibackground_png, BinaryData::jc303guibackground_pngSize);
-    g.drawImage (background, getLocalBounds().toFloat());
+    g.drawImage (background, panel.toFloat());
 
     // transparent detail layer on top
     juce::Image overlay = ImageCache::getFromMemory (BinaryData::jc303gui_png, BinaryData::jc303gui_pngSize);
-    g.drawImage (overlay, getLocalBounds().toFloat());
+    g.drawImage (overlay, panel.toFloat());
+
+    g.setColour (juce::Colour (0xffc7c7c9));
+    g.fillRect (0, 407, getWidth(), panelHeight - 407);
+
+    g.setColour (juce::Colour (0xff222226));
+    g.setFont (12.0f);
+    const auto rowLabel = [&] (const char* text, const juce::Component& firstButton)
+    {
+        g.drawText (text, 2, firstButton.getBounds().getCentreY() - 6,
+                    firstButton.getX() - 6, 12, juce::Justification::centredRight, false);
+    };
+    rowLabel ("Step", *stepSelectors[0]);
+    rowLabel ("Rest", *seqStepButtons[0]);
+    rowLabel ("Accent", *seqAccentButtons[0]);
+    rowLabel ("Slide", *seqSlideButtons[0]);
+
+    g.setColour (juce::Colour (0xff222226));
+    g.fillRect (status);
+    g.setColour (juce::Colour (0xff66666a));
+    g.drawHorizontalLine (status.getY(), 0.0f, static_cast<float> (status.getWidth()));
+
+    auto items = status.reduced (12, 0);
+    g.setFont (12.0f);
+    g.setColour (juce::Colour (0xffdedee0));
+    g.drawText ("MIDI IN", items.removeFromLeft (68), juce::Justification::centredLeft);
+    const auto indicator = [&] (const char* title, int width, bool on, juce::Colour active)
+    {
+        auto item = items.removeFromLeft (width);
+        const auto dot = item.removeFromLeft (16).toFloat().withSizeKeepingCentre (7.0f, 7.0f);
+        g.setColour (on ? active : juce::Colour (0xff515158));
+        g.fillEllipse (dot);
+        g.setColour (on ? juce::Colour (0xfff4f4f5) : juce::Colour (0xffadadb2));
+        g.drawText (title, item, juce::Justification::centredLeft);
+    };
+    indicator ("Clock", 76, midiLights.clock, juce::Colour (0xff73e197));
+    indicator ("Start", 76, midiLights.start, juce::Colour (0xffffad55));
+    indicator ("Downbeat", 98, midiLights.downbeat, juce::Colour (0xff78d3ff));
+    g.setColour (juce::Colour (0xff78d3ff));
+    tempoBounds = items.removeFromLeft (100);
+    g.drawText (tempoLabel, tempoBounds, juce::Justification::centredLeft);
+}
+
+void JC303Editor::mouseDown (const juce::MouseEvent& event)
+{
+    const auto& seq = processorRef.getSequencer();
+    if (! tempoBounds.contains (event.getPosition())
+        || seq.getSyncMode() != AcidSequencer303::SyncMode::Internal
+        || event.mods.isLeftButtonDown() == event.mods.isRightButtonDown())
+        return;
+
+    if (auto* tempo = valueTreeState.getParameter ("seqTempo"))
+    {
+        const auto delta = event.mods.isRightButtonDown() ? -1.0f : 1.0f;
+        const auto next = tempo->getNormalisableRange().snapToLegalValue (seq.getTempo() + delta);
+        tempo->beginChangeGesture();
+        tempo->setValueNotifyingHost (tempo->convertTo0to1 (next));
+        tempo->endChangeGesture();
+    }
 }
 
 void JC303Editor::showTuningMenu()
@@ -531,7 +674,30 @@ void JC303Editor::resized()
 
 void JC303Editor::timerCallback()
 {
+    const auto lights = processorRef.getMidiInputLights();
     auto& seq = processorRef.getSequencer();
+    const bool syncing = seq.getNumberedSync();
+    const auto mode = seq.getSyncMode();
+    const auto bpm = syncing || mode == AcidSequencer303::SyncMode::MidiClock
+        ? (lights.clock ? processorRef.midiBpm() : 0.f)
+        : mode == AcidSequencer303::SyncMode::Host ? processorRef.hostTempo() : seq.getTempo();
+    const juce::String label = bpm > 0 && std::isfinite (bpm) ? juce::String (bpm, 2) + " BPM" : "--.-- BPM";
+    if (! (lights == midiLights) || label != tempoLabel)
+    {
+        tempoLabel = label;
+        midiLights = lights;
+        repaint (getLocalBounds().removeFromBottom (statusHeight));
+    }
+    numberedSync.setToggleState (syncing, juce::dontSendNotification);
+    const juce::String syncLabel = ! syncing ? "Sync" : seq.isNumberedSyncLocked() ? "Sync: Locked"
+                                                                                 : "Sync: Waiting";
+    if (numberedSync.getButtonText() != syncLabel)
+        numberedSync.setButtonText (syncLabel);
+    const juce::String clockLabel = mode == AcidSequencer303::SyncMode::Internal ? "Clock: Internal"
+                                  : mode == AcidSequencer303::SyncMode::MidiClock ? "Clock: MIDI"
+                                                                                : "Clock: Host";
+    if (quickClock.getButtonText() != clockLabel)
+        quickClock.setButtonText (clockLabel);
     if (menuPage == nullptr)
         return;
     menuPage->handleParameterChanges();
@@ -543,22 +709,40 @@ void JC303Editor::timerCallback()
 
     const int length = seq.getTrackLength();
     const bool playing = seq.isRunning();
-    if (seqPlayButton->getToggleState() != playing)
-        seqPlayButton->setToggleState(playing, juce::dontSendNotification);
+    const bool playingOrArmed = playing || syncing || seq.isMidiJoinPending();
+    if (seqPlayButton->getToggleState() != playingOrArmed)
+        seqPlayButton->setToggleState(playingOrArmed, juce::dontSendNotification);
     seqPlayButton->setSecondary(playing && seq.getReversePlayback());
     const int currentStep = static_cast<int>(seq.getCurrentStep());
 
-    // keep the selected step inside the active pattern length
-    if (length > 0)
-        selectedStep = ((selectedStep % length) + length) % length;
+    const int stepsPerSlot = PatternText303::stepsPerRow;
+    const int playingSlot = currentStep / stepsPerSlot;
+    const int count = (length + stepsPerSlot - 1) / stepsPerSlot;
+    if (!loopLength.isMouseButtonDown())
+        loopLength.setValue (count, juce::dontSendNotification);
 
     // in rec mode the engine owns the record cursor — mirror it for display
     if (seq.isRecOn())
+    {
+        showPatternSlot (seq.getRecStep() / stepsPerSlot);
         selectedStep = seq.getRecStep();
+    }
+    else if (playing && followSlot.getToggleState() && selectedStep / stepsPerSlot != playingSlot)
+        showPatternSlot (playingSlot);
+
+    for (int slot = 0; slot < PatternText303::rowCount; ++slot)
+    {
+        auto& button = patternSlots[slot];
+        button.setToggleState (selectedStep / stepsPerSlot == slot, juce::dontSendNotification);
+        button.setColour (juce::TextButton::textColourOffId, slot < count ? juce::Colours::white : juce::Colours::grey);
+        button.setColour (juce::TextButton::textColourOnId, playing && slot == playingSlot
+                           ? juce::Colours::yellow : juce::Colours::white);
+    }
 
     const bool blinkOn = ((juce::Time::getMillisecondCounter() / 250) & 1) != 0;
 
-    for (int i = 0; i < 16; ++i)
+    const int first = selectedStep / stepsPerSlot * stepsPerSlot;
+    for (int i = first; i < first + stepsPerSlot; ++i)
     {
         const bool isCurrent = playing && i == currentStep;
         const bool isSelected = i == selectedStep;
@@ -575,7 +759,7 @@ void JC303Editor::timerCallback()
         stepSelectors[i]->setState(ledState);
 
         // note step button: ON == note active, rest == OFF
-        const bool noteOn = (i < length) && seq.stepOn(i);
+        const bool noteOn = seq.stepOn(i);
         if (seqStepButtons[i]->getToggleState() != noteOn)
             seqStepButtons[i]->setToggleState(noteOn, juce::dontSendNotification);
         seqStepButtons[i]->setSecondary(noteOn && seq.reverseOn(i));
@@ -594,9 +778,8 @@ void JC303Editor::timerCallback()
         // toggle shows slide or hammer on a note step and tie on a rest.
         constexpr int kBlue = SequencerStepSelector::kSecondary;
         const bool noteStep  = seq.stepOn(i);
-        const int accentState = (i >= length) ? 0 : seq.accentOn(i) ? 1 : seq.stepMuteOn(i) ? kBlue : 0;
-        const int slideState  = (i >= length) ? 0
-                              : ! noteStep    ? (seq.tieOn(i) ? 1 : 0)
+        const int accentState = seq.accentOn(i) ? 1 : seq.stepMuteOn(i) ? kBlue : 0;
+        const int slideState  = ! noteStep ? (seq.tieOn(i) ? 1 : 0)
                               : seq.slideOn(i) ? 1 : seq.hammerOn(i) ? kBlue : 0;
         seqAccentButtons[i]->setState(accentState);
         seqSlideButtons[i]->setState(slideState);
@@ -618,8 +801,8 @@ void JC303Editor::updateKeyboardForSelectedStep()
     const uint8_t rawNote = processorRef.getSequencer().getRawNote(selectedStep);
     if (processorRef.getSequencer().stepOn(selectedStep))
     {
-        // show the note in its own octave, not just its pitch class
-        seqKeyboard->setStartNote((rawNote / 12) * 12);
+        if (rawNote < seqKeyboard->getStartNote() || rawNote > seqKeyboard->endNote())
+            seqKeyboard->setStartNote((rawNote / 12) * 12);
         seqKeyboard->showNote(rawNote);
     }
     else
@@ -632,12 +815,31 @@ void JC303Editor::updateKeyboardForSelectedStep()
 void JC303Editor::selectStepFromSelector(int step)
 {
     auto& seq = processorRef.getSequencer();
-    // clicking a step at/after the active pattern length snaps to the last active step
-    const int length = seq.getTrackLength();
-    selectedStep = (step < length) ? step : length - 1;
+    selectedStep = juce::jlimit (0, SEQ303_STEP_MAX - 1, step);
     if (seq.isRecOn())
         seq.setRecStep(static_cast<uint8_t>(selectedStep));
+    if (seq.stepOn (selectedStep))
+        seqKeyboard->setStartNote (seq.getRawNote (selectedStep) / 12 * 12);
+    grabKeyboardFocus();
     updateKeyboardForSelectedStep();
+}
+void JC303Editor::showPatternSlot (int slot)
+{
+    const int steps = PatternText303::stepsPerRow;
+    slot = juce::jlimit (0, PatternText303::rowCount - 1, slot);
+    selectedStep = slot * steps + selectedStep % steps;
+    if (slot == visibleSlot)
+        return;
+    visibleSlot = slot;
+    for (int i = 0; i < SEQ303_STEP_MAX; ++i)
+    {
+        const bool visible = i / steps == slot;
+        seqStepButtons[i]->setVisible (visible);
+        seqStepNoteLabels[i]->setVisible (visible);
+        stepSelectors[i]->setVisible (visible);
+        seqAccentButtons[i]->setVisible (visible);
+        seqSlideButtons[i]->setVisible (visible);
+    }
 }
 juce::Slider* JC303Editor::createKnob(const juce::String& knobType, bool useModLookAndFeel, const juce::String& label)
 {
@@ -835,15 +1037,15 @@ void JC303Editor::setControlsLayout()
 // step toggles (note/rest editing), display LEDs above,and per-step
     // accent and slide/tie micro toggles below (click-to-select LEDs)
     const int switchStepWidth =  45;
-    const int switchStepHeight =  45;
+    const int switchStepHeight =  26;
     const int switchStepGap =  8;
     const int switchStepX0 =  44;   // x of the first step toggle
-    const int stepToggleY =  434;
+    const int stepToggleY =  459;
     const int ledWidth = switchStepWidth;
-    const int ledHeight = ledWidth * 34 / 62;
+    const int ledHeight =  16;
     const int ledY = stepToggleY - ledHeight - 1;   // just above the step toggles
-    const int microButtonHeight =  14;
-    const int microButtonGap    =  2;
+    const int microButtonHeight =  10;
+    const int microButtonGap    =  1;
     const int accentButtonY     = stepToggleY + switchStepHeight + microButtonGap;   // just below the step toggles
     const int slideButtonY      = accentButtonY + (microButtonHeight + microButtonGap);
     // menu navigation controls (top row), same width/aspect as the step selector
@@ -908,7 +1110,6 @@ void JC303Editor::setControlsLayout()
     if (menuPage != nullptr)   // resized() must not outlive the page during teardown
         menuPage->setBounds(displayMenuLocation.first, displayMenuLocation.second, displayMenuWidth, selectModelHeight);
 
-    // shared single-octave keyboard
     seqKeyboard->setBounds(keyboardLocation.first, keyboardLocation.second, 210, 66);
 
     // generative sequencer controls
@@ -957,33 +1158,26 @@ seqGenerateButton->setBounds(seqGenerateButtonLocation.first, seqGenerateButtonL
     //lfoDepthSlider->setBounds(lfoDepthLocation.first, lfoDepthLocation.second, sliderSmallSize, sliderSmallSize);
     //lfoDestinationSlider->setBounds(lfoDestinationLocation.first, lfoDestinationLocation.second, sliderSmallSize, sliderSmallSize);
 
+    for (int slot = 0; slot < PatternText303::rowCount; ++slot)
+        patternSlots[slot].setBounds (44 + 48 * slot, 410, 42, 23);
+    loopLabel.setBounds (438, 410, 69, 23);
+    loopLength.setBounds (507, 410, 102, 23);
+    followSlot.setBounds (625, 410, 85, 23);
+    auto statusControls = getLocalBounds().removeFromBottom (statusHeight);
+    numberedSync.setBounds (statusControls.removeFromRight (110).reduced (5, 2));
+    quickClock.setBounds (statusControls.removeFromRight (115).reduced (5, 2));
+
     // step toggles, display LEDs(just above each toggle)and per-step accent and slide/tie
     // micro toggles (stacked below each toggle)
-    for (int i =  0; i < 16; ++i)
+    for (int i = 0; i < SEQ303_STEP_MAX; ++i)
     {
-        const int stepX = switchStepX0 + i * (switchStepWidth + switchStepGap);
+        const int column = i % PatternText303::stepsPerRow;
+        const int stepX = switchStepX0 + column * (switchStepWidth + switchStepGap) + column / 4 * 3;
         seqStepButtons[i]->setBounds(stepX, stepToggleY, switchStepWidth, switchStepHeight);
         seqStepNoteLabels[i]->setBounds(stepX, stepToggleY, switchStepWidth, switchStepHeight);
         stepSelectors[i]->setBounds(stepX + (switchStepWidth - ledWidth) / 2, ledY, ledWidth, ledHeight);
         seqAccentButtons[i]->setBounds(stepX, accentButtonY, switchStepWidth, microButtonHeight);
         seqSlideButtons[i]->setBounds(stepX, slideButtonY, switchStepWidth, microButtonHeight);
-    }
-
-    // row labels for step LED / note-rest / accent / slide-tie rows (right-aligned,
-    // 4px left of each row)
-    {
-        const int labelGap = 2;
-        juce::Label* rowLabels[4] = { seqStepLabel, seqRestLabel, seqAccentLabel, seqSlideLabel };
-        const int rowYs[4] = { ledY, stepToggleY, accentButtonY, slideButtonY };
-        const int rowHs[4] = { ledHeight, switchStepHeight, microButtonHeight, microButtonHeight };
-        int labelW = 12;
-        for (int r = 0; r < 4; ++r)
-            labelW = juce::jmax(labelW, 12 + (int) juce::TextLayout::getStringWidth(rowLabels[r]->getFont(), rowLabels[r]->getText()));
-        for (int r = 0; r < 4; ++r)
-        {
-            auto* lbl = rowLabels[r];
-            lbl->setBounds(switchStepX0 - labelGap - labelW, rowYs[r], labelW, rowHs[r]);
-        }
     }
 
 }

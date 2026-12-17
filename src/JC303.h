@@ -16,6 +16,7 @@ using namespace dfl;
 
 // Aciduino Sequencer
 #include "sequencer/AcidSequencer303.h"
+#include "sequencer/MidiInputStatus303.h"
 
 // Allpass dispersion in front of the overdrive: it leaves the spectrum alone but smears the harmonics' phases,
 // reshaping the waveform's peaks, which changes how the distortion bites. Eight 2nd-order allpasses spread over
@@ -122,7 +123,6 @@ enum Open303Parameters
   ENVMOD,
   DECAY,
   ACCENT,
-  VOLUME,
   REVERSE_GATE,
   // MODs
   SWITCH_MOD,
@@ -269,6 +269,10 @@ public:
 
     /** Direct access for the Editor — pattern editing, randomize, display. */
     AcidSequencer303& getSequencer() { return _sequencer; }
+    static std::int64_t midiStatusTimeMs() noexcept;
+    MidiInputStatus303::Lights getMidiInputLights() const noexcept { return midiInputStatus.lights (midiStatusTimeMs()); }
+    float midiBpm() const noexcept { return midiInputStatus.tempo(); }
+    float hostTempo() const noexcept { return hostDisplayBpm.load (std::memory_order_relaxed); }
 
     /** Sync source: Internal (own BPM), Host (DAW transport), MidiClock. */
     void setSequencerSyncMode  (AcidSequencer303::SyncMode  m) { _sequencer.setSyncMode  (m); }
@@ -286,7 +290,15 @@ public:
     // ── Sequencer UI→audio command channel ────────────────────────────────────
     enum class SeqCommand : int { None = 0, Play, Stop, Generate, Clear, GeneratePitches, GenerateRhythm, Undo, Redo };
     void seqCommand (SeqCommand command) { _seqCommand.store (static_cast<int>(command), std::memory_order_release); }
+    void requestClearPatternSlot (int slot)
+    {
+        // Negative commands encode the zero-based slot so it travels in the
+        // same atomic as the operation, even as the editor follows playback.
+        if (slot >= 0 && slot < PatternText303::rowCount)
+            _seqCommand.store (-1 - slot, std::memory_order_release);
+    }
     bool requestSequencerPlayback (bool play);
+    void setQuickClockInternal (bool internal);
 
     // ── Custom tuning (AnaMark .tun), message thread only ─────────────────────
     /** Returns false and leaves the current map in place if the file is invalid. */
@@ -319,7 +331,7 @@ private:
     void pollTimelineInbox();
     void sampleMusicEvents();
     void setRemoteParameter (const juce::String& id, float normalised);
-    using MusicEventRecord = std::array<uint8_t, 68>;
+    using MusicEventRecord = std::array<uint8_t, 4 + 4 * SEQ303_STEP_MAX>;
     struct MusicKnob
     {
         juce::RangedAudioParameter* parameter;
@@ -328,7 +340,7 @@ private:
     };
     std::vector<MusicKnob> musicKnobs;
     std::array<MusicEventRecord, 16> musicEvents {};
-    std::array<uint8_t, 67> lastEventPattern {};
+    std::array<uint8_t, 3 + 4 * SEQ303_STEP_MAX> lastEventPattern {};
     std::uint64_t musicEventRevision { 0 };
     juce::Uuid musicEventSession;
     juce::uint32 lastMusicEventTick { 0 };
@@ -338,6 +350,8 @@ private:
     std::optional<unsigned int> controlGroup;
     juce::File timelineSocketPath;
     juce::File patternInbox, playInbox, volumeInbox;
+    std::array<juce::File, PatternText303::rowCount> rowInboxes;
+    std::array<juce::String, PatternText303::rowCount> lastRowRequests;
     juce::String lastPatternRequest, lastPlayRequest, lastVolumeRequest;
 
     // presets and overdrive models user data management
@@ -356,6 +370,9 @@ private:
 
     // ── Acid Sequencer ────────────────────────────────────────────────────────
     AcidSequencer303 _sequencer;
+    MidiInputStatus303 midiInputStatus;
+    std::int64_t statusSamples = 0;
+    std::atomic<float> hostDisplayBpm { 0 };
 
     // Pending note events populated by the sequencer callback during
     // _sequencer.processBlock(), then flushed into Open303 inside the
@@ -403,6 +420,7 @@ private:
     std::atomic<float>* decay = nullptr;
     std::atomic<float>* accent = nullptr;
     std::atomic<float>* volume = nullptr;
+    juce::SmoothedValue<float> masterGain { 1.0f };
     std::atomic<float>* reverseGate = nullptr;
     // MODs
     std::atomic<float>* switchModState = nullptr;
@@ -509,6 +527,8 @@ private:
     std::atomic<int> _pendingModWheel { -1 };   // CC 1 value awaiting the message thread, -1 = none
     std::atomic<int> _pendingOverdriveModel { -1 };   // overdrive model index awaiting the message thread
     std::atomic<int> _pendingSeqSyncMode { -1 };      // sync mode the host must be told about, -1 = none
+    std::atomic<bool> _manualInternalClock { false };
+    bool _restoreNumberedSync = false;  // message thread only
     std::atomic<int> _pendingProgram { -1 };          // program change awaiting the message thread
 
     //==============================================================================

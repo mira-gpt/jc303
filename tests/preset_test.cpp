@@ -626,8 +626,8 @@ static void testInitialPatternIsEmpty()
 {
     JC303 p;
     auto& seq = p.getSequencer();
-    CHECK (seq.getTrackLength() == 16, "fresh track length %d", (int) seq.getTrackLength());
-    for (int i = 0; i < 16; ++i)
+    CHECK (seq.getTrackLength() == SEQ303_DEFAULT_LENGTH, "fresh track length %d", (int) seq.getTrackLength());
+    for (int i = 0; i < SEQ303_STEP_MAX; ++i)
         CHECK (! seq.stepOn (i), "fresh step %d is not a rest", i);
 }
 
@@ -654,6 +654,86 @@ static void testInputPlaysWhileSequencerRuns (JC303& p)
     p.releaseResources();
     CHECK (rmsDb (out, 0, (int) (0.15 * 44100.0)) > -60.0,
            "input note was silent while the sequencer ran");
+}
+
+static void testQuickClockSwitch()
+{
+    using Mode = AcidSequencer303::SyncMode;
+    JC303 p;
+    p.setPlayConfigDetails (0, 2, 44100.0, 512);
+    p.prepareToPlay (44100.0, 512);
+    auto& seq = p.getSequencer();
+    seq.setNumberedSync (true);
+
+    p.setQuickClockInternal (true);
+    juce::AudioBuffer<float> buffer (2, 512);
+    juce::MidiBuffer midi;
+    midi.addEvent (juce::MidiMessage::midiStart(), 0);
+    p.processBlock (buffer, midi);
+    CHECK (seq.getSyncMode() == Mode::Internal && ! seq.getNumberedSync(),
+           "MIDI Start took over the explicit Internal clock");
+    CHECK (! seq.isRunning(), "external Start started Internal playback");
+
+    CHECK (p.requestSequencerPlayback (true), "Play was blocked in Internal mode");
+    midi.clear();
+    p.processBlock (buffer, midi);
+    CHECK (seq.isRunning(), "Internal Play did not start");
+    p.requestSequencerPlayback (false);
+    p.processBlock (buffer, midi);
+    CHECK (! seq.isRunning(), "Internal Stop did not stop");
+
+    p.setQuickClockInternal (false);
+    CHECK (seq.getSyncMode() == Mode::MidiClock && seq.getNumberedSync(),
+           "switching back did not restore numbered MIDI sync");
+    p.releaseResources();
+}
+
+static void testMasterVolumeMutesAfterDrive()
+{
+    for (int mode = 0; mode < 4; ++mode)
+    {
+        JC303 p;
+        p.setCurrentProgram (0);
+        setParam (p, "cutoff", 0.9f);
+        setParam (p, "volume", 0.72f);
+        setParam (p, "switchOverdriveState", mode == 1 || mode == 2 ? 1.0f : 0.0f);
+        setParam (p, "overdrivePreVca", mode == 2 ? 1.0f : 0.0f);
+        setParam (p, "overdriveDryWet", 1.0f);
+        setParam (p, "seqStartMode", 0.0f);
+        p.setPlayConfigDetails (0, 2, 44100.0, 512);
+        p.prepareToPlay (44100.0, 512);
+        CHECK (p.getSequencer().loadTextPattern (mode == 3 ? "C#2~! C#~ C#~ C#~" : "C#2! C# C# C#"),
+               "could not load test pattern");
+
+        juce::AudioBuffer<float> buffer (2, 512);
+        auto renderClock = [&] (bool start, bool stop, int blocks)
+        {
+            float peak = 0.0f;
+            for (int b = 0; b < blocks; ++b)
+            {
+                juce::MidiBuffer midi;
+                if (b == 0 && stop)
+                    midi.addEvent (juce::MidiMessage::midiStop(), 0);
+                if (b == 0 && start)
+                    midi.addEvent (juce::MidiMessage::midiStart(), 0);
+                if (b % 2 == 0)
+                    midi.addEvent (juce::MidiMessage::midiClock(), 1);
+                buffer.clear();
+                p.processBlock (buffer, midi);
+                // Skip the first block, which may contain the intentional gain ramp.
+                if (b != 0)
+                    peak = std::max (peak, buffer.getMagnitude (0, 512));
+            }
+            return peak;
+        };
+        CHECK (renderClock (true, false, 24) > 1e-4f, "mode %d: test signal was silent", mode);
+        setParam (p, "volume", 0.0f);
+        CHECK (renderClock (false, false, 24) == 0.0f, "mode %d: sound leaked after mute", mode);
+        CHECK (renderClock (true, true, 24) == 0.0f, "mode %d: MIDI restart unmuted output", mode);
+        setParam (p, "volume", 0.72f);
+        CHECK (renderClock (true, true, 24) > 1e-4f, "mode %d: could not unmute", mode);
+        p.releaseResources();
+    }
 }
 
 // every preset makes clean sound: finite, audible, under full scale, and level-matched to the bank
@@ -719,7 +799,9 @@ int main (int argc, char** argv)
         testInputPlaysWhileSequencerRuns (p);
     }
     testModKnobs();
+    testQuickClockSwitch();
     testInitialPatternIsEmpty();
+    testMasterVolumeMutesAfterDrive();
 
     if (failures == 0)
         std::printf ("preset_test: all passed\n");

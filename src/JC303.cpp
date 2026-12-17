@@ -1,4 +1,5 @@
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <tuple>
@@ -21,6 +22,19 @@
 
 namespace
 {
+    // At the factory setting (75%), the old Volume mapping fed post-VCA Drive
+    // at -15 dB. Keep that calibration and let only the final gain vary so a
+    // preset's distortion character does not depend on the master fader.
+    constexpr float kDriveReferenceDb = -15.0f;
+
+    float masterVolumeGain (float value)
+    {
+        if (! std::isfinite (value) || value <= 0.0f)
+            return 0.0f;
+        // Keep the existing nonzero gain curve relative to the calibrated VCA.
+        return juce::Decibels::decibelsToGain (-60.0f + 60.0f * juce::jmin (value, 1.0f) - kDriveReferenceDb);
+    }
+
 #if JUCE_LINUX
     constexpr int kFileInboxTimer = 1;
     constexpr int kTimelineInboxTimer = 2;
@@ -483,8 +497,8 @@ JC303::JC303()
             std::make_unique<juce::AudioParameterInt> ("seqLength",
                                                         "Seq Length",
                                                         1,
-                                                        16,
-16),
+                                                        SEQ303_STEP_MAX,
+                                                        SEQ303_DEFAULT_LENGTH),
             std::make_unique<juce::AudioParameterInt> ("seqTempo",
                                                         "Seq Tempo BPM",
                                                         20,
@@ -501,17 +515,17 @@ JC303::JC303()
             std::make_unique<juce::AudioParameterInt> ("seqShift",
                                                         "Seq Shift",
                                                         0,
-                                                        15,
+                                                        SEQ303_STEP_MAX - 1,
                                                         0),
             std::make_unique<juce::AudioParameterInt> ("seqPitchRotate",
                                                         "Seq Pitch Rotate",
                                                         0,
-                                                        15,
+                                                        SEQ303_STEP_MAX - 1,
                                                         0),
             std::make_unique<juce::AudioParameterInt> ("seqPitchLength",
                                                         "Seq Pitch Length",
                                                         0,
-                                                        16,
+                                                        SEQ303_STEP_MAX,
                                                         0),
             std::make_unique<juce::AudioParameterFloat> ("seqSwing",
                                                         "Seq Swing",
@@ -636,7 +650,7 @@ JC303::JC303()
     setParameter(ENVMOD, *envelopMod);
     setParameter(DECAY, *decay);
     setParameter(ACCENT, *accent);
-    setParameter(VOLUME, *volume);
+    open303Core.setVolume (kDriveReferenceDb); // fixed reference; master stays last
     setParameter(REVERSE_GATE, *reverseGate);
     // MOD/LFO/sub-osc values are applied only through setDevilMod so a mod-off
     // startup never overwrites the restored core defaults (they are all loaded
@@ -765,6 +779,8 @@ JC303::JC303()
             return;
         const auto stem = "instance-" + instance;
         patternInbox = directory.getChildFile (stem + ".current");
+        for (int row = 1; row <= PatternText303::rowCount; ++row)
+            rowInboxes[row - 1] = directory.getChildFile (stem + ".row-" + juce::String (row));
         if (number == 1)
         {
             playInbox = directory.getChildFile (stem + ".play");
@@ -835,12 +851,11 @@ void JC303::startTimelineInbox (const juce::File& path)
 #endif
 }
 
-static std::array<uint8_t, 67> encodeLivePattern (const AcidSequencer303& sequencer)
+static std::array<uint8_t, 3 + 4 * SEQ303_STEP_MAX> encodeLivePattern (const AcidSequencer303& sequencer)
 {
     TrackData303 snapshot;
     sequencer.copyTrackData (snapshot);
-    static_assert (SEQ303_STEP_MAX == 16);
-    std::array<uint8_t, 67> reply { 'P', '1', snapshot.stepLength };
+    std::array<uint8_t, 3 + 4 * SEQ303_STEP_MAX> reply { 'P', '3', snapshot.stepLength };
     for (std::size_t step = 0; step < SEQ303_STEP_MAX; ++step)
     {
         const auto& entry = snapshot.step[step];
@@ -983,7 +998,7 @@ void JC303::pollTimelineInbox()
             else
             {
                 const auto total = std::min<std::uint64_t> (musicEventRevision, musicEvents.size());
-                std::string reply = "E1 " + musicEventSession.toString().toStdString() + " "
+                std::string reply = "E3 " + musicEventSession.toString().toStdString() + " "
                     + std::to_string (musicEventRevision) + " " + std::to_string (total) + "\n";
                 for (auto rev = musicEventRevision - total; rev < musicEventRevision; ++rev)
                 {
@@ -1063,8 +1078,6 @@ void JC303::startScheduledChain (std::string_view packet)
 
     if (_sequencer.getSyncMode() != AcidSequencer303::SyncMode::Internal || slots == 0)
         return;
-    if (auto* length = parameters.getParameter ("seqLength"))
-        setRemoteParameter ("seqLength", length->convertTo0to1 (16.0f));
     const auto bpm = static_cast<float> (tempo) / 1000.0f;
     if (auto* speed = parameters.getParameter ("seqTempo"))
         setRemoteParameter ("seqTempo", speed->convertTo0to1 (std::round (bpm)));
@@ -1082,10 +1095,19 @@ void JC303::timerCallback (int timerId)
     if (! djControlDirectory (patternInbox.getParentDirectory(), controlGroup))
         return;
     const auto pattern = takeLocalRequest (patternInbox, lastPatternRequest, controlGroup);
-    if (pattern.isNotEmpty() && _sequencer.loadTextPattern (pattern.toStdString()))
+    const bool resetLength = pattern.isNotEmpty() && _sequencer.loadTextPattern (pattern.toStdString());
+    bool changed = resetLength;
+    for (int row = 1; row <= PatternText303::rowCount; ++row)
     {
-        if (auto* length = parameters.getParameter ("seqLength"))
-            setRemoteParameter ("seqLength", length->convertTo0to1 (16.0f));
+        const auto text = takeLocalRequest (rowInboxes[row - 1], lastRowRequests[row - 1], controlGroup);
+        if (text.isNotEmpty())
+            changed |= _sequencer.loadTextRow (row, text.toStdString());
+    }
+    if (changed)
+    {
+        if (resetLength)
+            if (auto* length = parameters.getParameter ("seqLength"))
+                setRemoteParameter ("seqLength", length->convertTo0to1 (static_cast<float> (SEQ303_DEFAULT_LENGTH)));
         updateHostDisplay (juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true));
     }
 
@@ -1102,6 +1124,22 @@ void JC303::timerCallback (int timerId)
 #else
     juce::ignoreUnused (timerId);
 #endif
+}
+
+void JC303::setQuickClockInternal (bool internal)
+{
+    using Mode = AcidSequencer303::SyncMode;
+    auto* param = parameters.getParameter ("seqSyncMode");
+    const auto mode = internal ? Mode::Internal : Mode::MidiClock;
+    _manualInternalClock.store (internal, std::memory_order_release);
+    _pendingSeqSyncMode.store (-1, std::memory_order_release);
+    if (internal)
+        _restoreNumberedSync = _sequencer.getNumberedSync();
+    param->beginChangeGesture();
+    param->setValueNotifyingHost (param->convertTo0to1 (static_cast<float> (mode)));
+    param->endChangeGesture();
+    _sequencer.setSyncMode (mode); // the parameter may already have this value
+    _sequencer.setNumberedSync (! internal && _restoreNumberedSync);
 }
 
 bool JC303::requestSequencerPlayback (bool play)
@@ -1322,7 +1360,7 @@ void JC303::handleAsyncUpdate()
     // An incoming MIDI Start switched us to Midi Clock on the audio thread; tell
     // the host from here so it never gets a parameter notification from process().
     const int syncMode = _pendingSeqSyncMode.exchange (-1, std::memory_order_acq_rel);
-    if (syncMode >= 0)
+    if (syncMode >= 0 && ! _manualInternalClock.load (std::memory_order_acquire))
         if (auto* p = parameters.getParameter ("seqSyncMode"))
         {
             p->beginChangeGesture();
@@ -1385,19 +1423,31 @@ void JC303::applySeqCommands()
                                           std::memory_order_acq_rel);
     if (cmd == static_cast<int>(SeqCommand::None))
         return;
+    if (cmd < 0)
+    {
+        _sequencer.clearPatternSlot (-1 - cmd);
+        return;
+    }
 
     switch (static_cast<SeqCommand>(cmd))
     {
     case SeqCommand::Play:
-        _sequencer.start();
+        if (_sequencer.getNumberedSync())
+            break; // already armed on the numbered clock
+        if (_sequencer.getSyncMode() == AcidSequencer303::SyncMode::MidiClock)
+            _sequencer.joinOnMidiBar();
+        else
+            _sequencer.start();
         break;
 
     case SeqCommand::Stop:
+        _sequencer.setNumberedSync (false);
         _sequencer.cancelTextChain();
         _sequencer.stop();
         break;
 
     case SeqCommand::Clear:
+        _sequencer.cancelTextChain();
         _sequencer.pushUndo();
         _sequencer.clearTrack();
         resetSeqOffsets (OffsetTranspose | OffsetShift | OffsetPitchRotate);
@@ -1474,7 +1524,7 @@ void JC303::updateOpen303Parameters()
     setParameter(RESONANCE, *resonance);
     setParameter(ENVMOD, *envelopMod);
     setParameter(ACCENT, *accent);
-    setParameter(VOLUME, *volume);
+    masterGain.setTargetValue (masterVolumeGain (volume->load()));
     setParameter(REVERSE_GATE, *reverseGate);
     // setDevilMod adjusts decayMin/decayMax and (re)applies the mod pots (or restores fixed 303
     // values), so it must run before DECAY, which reads that range.
@@ -1529,11 +1579,6 @@ void JC303::setParameter (Open303Parameters index, float value)
     case ACCENT:
         open303Core.setAccent(
             linToLin(value, 0.0, 1.0,   0.0,    100.0)
-        );
-        break;
-    case VOLUME:
-        open303Core.setVolume(
-            linToLin(value, 0.0, 1.0, -60.0,      0.0)
         );
         break;
     case REVERSE_GATE:
@@ -1940,6 +1985,8 @@ void JC303::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     // init open303
     open303Core.setSampleRate(sampleRate);
+    masterGain.reset (sampleRate, 0.005);
+    masterGain.setCurrentAndTargetValue (masterVolumeGain (volume->load()));
     // init guitarML
     guitarML.prepareProcessing(sampleRate, samplesPerBlock);
     // init overdrive dry/wet processor
@@ -1952,6 +1999,7 @@ void JC303::prepareToPlay (double sampleRate, int samplesPerBlock)
     // 960 PPQN is the JUCE default and is compatible with all major DAWs.
     // The sequencer adapts all pulse maths to this resolution.
     _sequencer.prepare (sampleRate, 960.0);
+    midiInputStatus.reset();
     setPatternVoice ({});
     _pendingCount     = 0;
     _wasHostPlaying   = false;
@@ -1966,6 +2014,7 @@ void JC303::releaseResources()
 {
     // Stop sequencer and flush any held notes when playback stops
     _sequencer.stop();
+    midiInputStatus.reset();
     _pendingCount = 0;
 }
 
@@ -2136,9 +2185,10 @@ void JC303::renderMidi (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi
     // Midi Clock so we follow the signal.  The user's Start Mode still decides
     // whether the Start itself starts the sequencer (Transport = yes, Note
     // Trigger = wait for the first note) and MIDI Stop/Clock follow below.
-    if (! _sequencer.isRunning())
+    if (! _manualInternalClock.load (std::memory_order_acquire)
+        && ! _sequencer.isRunning() && ! _sequencer.getNumberedSync())
         for (const auto meta : midiMessages)
-            if (meta.getMessage().isMidiStart())
+            if (meta.numBytes == 1 && meta.data[0] == MidiInputStatus303::startByte)
             {
                 _sequencer.setSyncMode (AcidSequencer303::SyncMode::MidiClock);
                 _pendingSeqSyncMode.store (static_cast<int> (AcidSequencer303::SyncMode::MidiClock),
@@ -2147,6 +2197,7 @@ void JC303::renderMidi (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi
                 break;
             }
 
+    hostDisplayBpm.store (static_cast<float> (hostBpm), std::memory_order_relaxed);
     _sequencer.processBlock (midiMessages,
                              numSamples,
                              hostIsPlaying,
@@ -2362,6 +2413,12 @@ void JC303::updateModSlot(int index)
                            *modSlotAmount[index]);
 }
 
+std::int64_t JC303::midiStatusTimeMs() noexcept
+{
+    using namespace std::chrono;
+    return duration_cast<milliseconds> (steady_clock::now().time_since_epoch()).count();
+}
+
 void JC303::processBlock (juce::AudioBuffer<float>& buffer,
                           juce::MidiBuffer& midiMessages)
 {
@@ -2371,6 +2428,23 @@ void JC303::processBlock (juce::AudioBuffer<float>& buffer,
     // Render writes channel 0 and copies it to the rest; nothing to do without it.
     if (numSamples <= 0 || buffer.getNumChannels() <= 0)
         return;
+
+    std::int64_t midiStatusMs = -1;
+    for (const auto meta : midiMessages)
+    {
+        if (meta.numBytes != 1)
+            continue;
+        const auto byte = meta.data[0];
+        if (byte != MidiInputStatus303::clockByte && byte != MidiInputStatus303::startByte
+            && byte != MidiInputStatus303::stopByte)
+            continue;
+        if (midiStatusMs == -1)
+            midiStatusMs = midiStatusTimeMs();
+        midiInputStatus.receive (byte, midiStatusMs);
+        if (byte == MidiInputStatus303::clockByte)
+            midiInputStatus.clockSample (statusSamples + meta.samplePosition, getSampleRate());
+    }
+    statusSamples += numSamples;
 
     // Apply any pending parameter changes here on the audio thread, before rendering, so open303's
     // coefficients are never rewritten concurrently with getSample() reading them.
@@ -2396,6 +2470,13 @@ void JC303::processBlock (juce::AudioBuffer<float>& buffer,
 
     // sequencer tick + MIDI handling + sample-accurate audio render
     renderMidi (buffer, midiMessages);
+
+    // Master gain is downstream of every Drive mode, including Drive enabled
+    // by an individual step. Let the synth keep running while the output is muted.
+    if (! masterGain.isSmoothing() && masterGain.getCurrentValue() == 0.0f)
+        buffer.clear (0, 0, numSamples);
+    else
+        masterGain.applyGain (buffer.getWritePointer (0), numSamples);
 
     // copy mono channel to stereo
     for (int ch = 1; ch < buffer.getNumChannels(); ++ch)
@@ -2587,7 +2668,7 @@ void JC303::setStateInformation (const void* data, int sizeInBytes)
             if (seqXml != nullptr)
             {
                 _sequencer.setTrackLength (static_cast<uint8_t>
-                                            (seqXml->getIntAttribute ("stepLength", SEQ303_STEP_MAX)));
+                                            (seqXml->getIntAttribute ("stepLength", SEQ303_DEFAULT_LENGTH)));
 
                 // Mirror the AcidSeq303 child (source of truth for length) into the
                 // APVTS params so the UI, LEN knob and the saved param state agree.

@@ -10,6 +10,7 @@
 #include "StepNoteLabel.h"
 #include "../shared/MenuPage.h"
 #include "../shared/SeqKeyboard.h"
+#include "../shared/SeqNoteKeys.h"
 
 typedef juce::AudioProcessorValueTreeState::SliderAttachment SliderAttachment;
 typedef juce::AudioProcessorValueTreeState::ButtonAttachment ButtonAttachment;
@@ -24,15 +25,19 @@ public:
 
     //==============================================================================
     void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
     void resized() override;
     void timerCallback() override;
     bool keyPressed (const juce::KeyPress&) override;
+    bool keyStateChanged (bool isKeyDown) override;
+    void focusOfChildComponentChanged (FocusChangeType) override;
     void updateKeyboardForSelectedStep();
     void selectStepFromSelector(int step);
 
     void setScaleFactor(float scale) override { juce::AudioProcessorEditor::setScaleFactor(1.0f); }
 
 private:
+    std::array<bool, SeqNoteKeys::keys.size()> computerNoteHeld {};
     juce::Slider* createKnob(const juce::String& knobType, bool useModLookAndFeel = false, const juce::String& label = "");
     juce::Slider* createModKnob(const juce::String& label);
     AssignableSlider* createAssignableSlider(const juce::String& label, juce::Label*& labelOut);
@@ -43,6 +48,11 @@ private:
     juce::Label* createLabel(const juce::String& text);
     void setControlsLayout();
     void selectMenu(int mode);
+    static constexpr int panelHeight = 540;
+    static constexpr int statusHeight = 24;
+    MidiInputStatus303::Lights midiLights {};
+    juce::String tempoLabel { "--.-- BPM" };
+    juce::Rectangle<int> tempoBounds;
 
     // This reference is provided as a quick way for your editor to
     // access the processor object that created it.
@@ -111,16 +121,20 @@ private:
     int menuMode = 0;
     // sequencer step toggles (note/rest editing), per-step accent and slide/tie toggles,
     // and click-to-select display LEDs
-    SwitchButton* seqStepButtons[16];
-    StepNoteLabel* seqStepNoteLabels[16];   // stored pitch name overlaid on each step button
-    SequencerStepSelector* seqAccentButtons[16];
-    SequencerStepSelector* seqSlideButtons[16];
-    SequencerStepSelector* stepSelectors[16];
-    juce::Label* seqAccentLabel;
-    juce::Label* seqSlideLabel;
-    juce::Label* seqStepLabel;
-    juce::Label* seqRestLabel;
+    SwitchButton* seqStepButtons[SEQ303_STEP_MAX];
+    StepNoteLabel* seqStepNoteLabels[SEQ303_STEP_MAX];
+    SequencerStepSelector* seqAccentButtons[SEQ303_STEP_MAX];
+    SequencerStepSelector* seqSlideButtons[SEQ303_STEP_MAX];
+    SequencerStepSelector* stepSelectors[SEQ303_STEP_MAX];
+    std::array<juce::TextButton, PatternText303::rowCount> patternSlots;
+    juce::ToggleButton followSlot { "Follow" };
+    juce::TextButton numberedSync { "Sync" };
+    juce::TextButton quickClock { "Clock: Internal" };
+    juce::Label loopLabel;
+    juce::Slider loopLength;
     int selectedStep = 0;
+    int visibleSlot = -1;
+    void showPatternSlot (int slot);
     juce::String shownPresetBank = currentPresetBank();   // the bank the menu's preset list was built from
     juce::TooltipWindow tooltipWindow { this, 700 };
 
@@ -176,7 +190,6 @@ private:
     std::unique_ptr<SliderAttachment> lfoDestinationAttachment;
     // shared LCD menu page component (pages: PST, OVD, MOD, SEQ)
     std::unique_ptr<MenuPage> menuPage;
-    // shared single-octave keyboard (API-ready for sequencer wiring)
     SeqKeyboard* seqKeyboard;
 
     // our value tree state

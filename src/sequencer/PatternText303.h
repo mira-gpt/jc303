@@ -24,7 +24,10 @@ namespace PatternText303
         bool accent { false };
     };
 
-    using Steps = std::array<Step, 16>;
+    inline constexpr int stepsPerRow = 16;
+    inline constexpr int rowCount = 8;
+    inline constexpr int defaultLoopRows = 4;
+    using Steps = std::array<Step, stepsPerRow>;
 
     // Same octave convention as the JC-303 editor: middle C is C3 (MIDI 60).
     inline std::optional<Steps> parse (std::string_view text)

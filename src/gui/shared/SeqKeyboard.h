@@ -2,7 +2,7 @@
 
 #include <JuceHeader.h>
 
-// Single-octave playable keyboard, shared across GUI themes (same pattern as
+// Playable keyboard, shared across GUI themes (same pattern as
 // MenuPage.h). Pure view/controller: it owns a MidiKeyboardState and reports
 // key presses through pluggable callbacks so a theme can later route them into
 // the JC303 engine / sequencer without any per-theme rework.
@@ -10,8 +10,6 @@ class SeqKeyboard  : public juce::Component,
                      public juce::MidiKeyboardStateListener
 {
 public:
-    // startNote is the lowest MIDI note (chromatic); the keyboard spans the 12
-    // semitones above it, i.e. exactly one octave.
     SeqKeyboard (int startNote = 36)
         : keyboard (keyboardState,
                     juce::MidiKeyboardComponent::horizontalKeyboard)
@@ -19,10 +17,8 @@ public:
         this->startNote = juce::jlimit (24, 108, startNote);
         keyboardState.addListener (this);
 
-        keyboard.setAvailableRange (startNote, startNote + 11);
-        keyboard.setKeyWidth (getLocalBounds().getWidth() > 0
-                                  ? (float) getLocalBounds().getWidth() / 7.0f
-                                  : 30.0f);
+        keyboard.setAvailableRange (this->startNote, endNote());
+        keyboard.onCycle = [this] { if (onCycleOctave) onCycleOctave(); };
         keyboard.setScrollButtonsVisible (false);
         keyboard.setOctaveForMiddleC (3); // DAW convention: MIDI 60 = C3, lowest step note 24 = C0
         keyboard.onWheel = [this] (const juce::MouseWheelDetails& wheel)
@@ -95,8 +91,10 @@ public:
     // note of the selected sequencer step. The keyboard octave has already moved
     // by the time this is called.
     std::function<void (int deltaSemitones)> onOctaveScroll;
+    std::function<void()> onCycleOctave;
 
     int  getStartNote() const { return startNote; }
+    int endNote() const { return juce::jmin (127, startNote + 31); }
 
     // Moves the whole keyboard up/down by whole octaves. startNote is always a C
     // (multiple of 12), so the visible layout never shifts — only the octave of
@@ -107,7 +105,8 @@ public:
         startNote = juce::jlimit (24, 108, note);  // 24 = lowest step note; 108 + 11 = 119 < 128
         if (startNote == oldStart)
             return;
-        keyboard.setAvailableRange (startNote, startNote + 11);
+        keyboard.setAvailableRange (startNote, endNote());
+        resized();
         if (shownNote >= 0)
         {
             const int relative = ((shownNote - oldStart) % 12 + 12) % 12;
@@ -156,8 +155,21 @@ private:
         using juce::MidiKeyboardComponent::MidiKeyboardComponent;
 
         std::function<void (const juce::MouseWheelDetails&)> onWheel;
+        std::function<void()> onCycle;
 
     private:
+        bool mouseDownOnKey (int, const juce::MouseEvent& e) override
+        {
+            if (! e.mods.isPopupMenu()) return true;
+            onCycle();
+            return false;
+        }
+
+        bool mouseDraggedToKey (int, const juce::MouseEvent& e) override
+        {
+            return ! e.mods.isPopupMenu();
+        }
+
         void mouseWheelMove (const juce::MouseEvent&,
                              const juce::MouseWheelDetails& wheel) override
         {
@@ -183,7 +195,9 @@ private:
     void resized() override
     {
         keyboard.setBounds (getLocalBounds());
-        keyboard.setKeyWidth (getWidth() > 0 ? (float) getWidth() / 7.0f : 30.0f);
+        const int whites = (endNote() - startNote) / 12 * 7 + 5;
+        if (getWidth() > 0)
+            keyboard.setKeyWidth (static_cast<float> (getWidth()) / whites);
     }
 
     juce::MidiKeyboardState keyboardState;
