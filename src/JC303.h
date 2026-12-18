@@ -367,6 +367,7 @@ private:
     std::array<juce::File, PatternText303::rowCount> rowInboxes;
     std::array<juce::String, PatternText303::rowCount> lastRowRequests;
     juce::String lastPatternRequest, lastPlayRequest, lastVolumeRequest;
+    juce::String startupPatternRequest;
 
     // presets and overdrive models user data management
     void setupDataDirectories();

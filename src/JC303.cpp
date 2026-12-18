@@ -750,6 +750,7 @@ JC303::JC303()
             return;
         const auto stem = "instance-" + instance;
         patternInbox = directory.getChildFile (stem + ".current");
+        takeLocalRequest (patternInbox, startupPatternRequest, controlGroup);
         for (int row = 1; row <= PatternText303::rowCount; ++row)
             rowInboxes[row - 1] = directory.getChildFile (stem + ".row-" + juce::String (row));
         if (number == 1)
@@ -1066,8 +1067,9 @@ void JC303::timerCallback (int timerId)
     if (! djControlDirectory (patternInbox.getParentDirectory(), controlGroup))
         return;
     const auto pattern = takeLocalRequest (patternInbox, lastPatternRequest, controlGroup);
-    const bool resetLength = pattern.isNotEmpty() && _sequencer.loadTextPattern (pattern.toStdString());
-    bool changed = resetLength;
+    const bool restoring = lastPatternRequest == startupPatternRequest;
+    bool changed = pattern.isNotEmpty() && _sequencer.loadTextPattern (pattern.toStdString(), restoring);
+    const bool resetLength = changed && ! restoring;
     for (int row = 1; row <= PatternText303::rowCount; ++row)
     {
         const auto text = takeLocalRequest (rowInboxes[row - 1], lastRowRequests[row - 1], controlGroup);

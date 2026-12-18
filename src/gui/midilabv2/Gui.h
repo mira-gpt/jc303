@@ -142,6 +142,7 @@ private:
     void updatePhones();
     std::array<juce::TextButton, 4> fromMixxx;
     juce::TextButton fromFurnace { "Copy Furnace" };
+    juce::ToggleButton allChannels { "All" };
     juce::Label melodyStatus;
     juce::Component channelStrip;
     juce::Viewport channelView;

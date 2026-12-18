@@ -99,6 +99,53 @@ static void testTextPattern()
     CHECK (ons.size() >= 2 && ons[0].note == 73 && ons[1].at - ons[0].at == 64 * kStep);
     CHECK (r.seq.loadTextPattern ("0000-0000-0000-0000"));
     CHECK (! r.seq.stepOn (0) && r.seq.isRunning());
+    for (int slots = 1; slots <= 8; ++slots)
+    {
+        r.seq.setTrackLength (slots * 16);
+        CHECK (r.seq.loadTextPattern ("C3", true));
+        CHECK (r.seq.getTrackLength() == slots * 16);
+    }
+}
+
+static void testCopyStepField()
+{
+    Rig r;
+    auto& seq = r.seq;
+    using Field = AcidSequencer303::StepField;
+    seq.setTrackLength (16);
+    constexpr int source = 3 * 16 + 15;
+    for (int i = 15; i < 128; i += 16)
+    {
+        seq.setRest (i, false);
+        seq.setStepData (i, 48);
+        seq.setAccent (i, i == source);
+        seq.setSlide (i, i == source);
+        seq.setStepData (i - 1, 55);
+    }
+    seq.setStepData (source, 72);
+    seq.setRest (31, true);
+    seq.copyStepFieldToAllPatterns (source, Field::Slide);
+    for (int i = 15; i < 128; i += 16)
+    {
+        CHECK (i == 31 ? seq.tieOn (i) : seq.slideOn (i));
+        CHECK (seq.accentOn (i) == (i == source));
+        CHECK (seq.getRawNote (i) == (i == source ? 72 : 48));
+    }
+    CHECK (seq.undo());
+    CHECK (! seq.slideOn (15) && ! seq.tieOn (31) && ! seq.slideOn (127));
+    CHECK (seq.redo());
+    seq.copyStepFieldToAllPatterns (source, Field::Accent);
+    seq.copyStepFieldToAllPatterns (source, Field::Note);
+    for (int i = 15; i < 128; i += 16)
+    {
+        CHECK (seq.stepOn (i) && seq.getRawNote (i) == 72);
+        CHECK (seq.accentOn (i) && ! seq.tieOn (i));
+        CHECK (seq.getRawNote (i - 1) == 55);
+    }
+    seq.setSlide (source, false);
+    seq.copyStepFieldToAllPatterns (source, Field::Slide);
+    CHECK (! seq.slideOn (15) && ! seq.slideOn (127) && seq.accentOn (127));
+    CHECK (seq.getTrackLength() == 16);
 }
 
 static void testClearPatternSlot()
@@ -1555,6 +1602,7 @@ int main()
     testPatternBank();
     testMidiInputStatus();
     testTextPattern();
+    testCopyStepField();
     testClearPatternSlot();
     testPatternRowsAndMidiBarJoin();
     testNumberedMidiSync();

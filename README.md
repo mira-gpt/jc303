@@ -269,6 +269,7 @@ A blue accent toggle is a mute; a blue slide toggle is a hammer. Shift-clicking 
 ### Setting the pattern length
 
 - **LoopLen** sets the number of patterns to play, from 1 through 8. At 4, playback loops through slots 1–4 and keeps slots 5–8 stored.
+- **Right-click** a note or its LED, Accent, or Slide to copy just that control's current state to the same step in all eight patterns, including those outside LoopLen. Off states copy too. Slide acts as Tie on rests. Undo reverses the whole copy.
 - **Follow** shows the currently playing slot. Select any slot to edit it; selecting while playing turns Follow off so the editor stays on that slot.
 - With a running MIDI clock anchored by MIDI Start, local Play joins at the next bar without restarting the other instruments.
 

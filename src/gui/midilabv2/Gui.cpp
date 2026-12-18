@@ -459,6 +459,14 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
             else
                 requestMelody (false, selected.joinIntoString (","));
         };
+        allChannels.setWantsKeyboardFocus (false);
+        allChannels.setTooltip ("Select or clear all Furnace channels");
+        allChannels.onClick = [this]
+        {
+            for (auto* channel : channels)
+                channel->setToggleState (allChannels.getToggleState(), juce::dontSendNotification);
+        };
+        addAndMakeVisible (allChannels);
         channelView.setViewedComponent (&channelStrip, false);
         channelView.setScrollBarsShown (false, true);
         channelView.setScrollBarThickness (9);
@@ -506,6 +514,16 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
     for (int i = 0; i < SEQ303_STEP_MAX; ++i)
     {
         const int step = i;
+        using Field = AcidSequencer303::StepField;
+        const auto copyField = [this, step] (Field field)
+        {
+            processorRef.getSequencer().copyStepFieldToAllPatterns (step, field);
+            processorRef.updateHostDisplay (juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true));
+        };
+        seqStepButtons[i]->onRightClick = [copyField] { copyField (Field::Note); };
+        stepSelectors[i]->onRightClick = seqStepButtons[i]->onRightClick;
+        seqAccentButtons[i]->onRightClick = [copyField] { copyField (Field::Accent); };
+        seqSlideButtons[i]->onRightClick = [copyField] { copyField (Field::Slide); };
         seqStepButtons[i]->onClick = [this, step]
         {
             auto& seq = processorRef.getSequencer();
@@ -722,20 +740,51 @@ JC303Editor::~JC303Editor()
 }
 
 #if JUCE_LINUX
+namespace
+{
+struct ChannelToggle final : juce::ToggleButton
+{
+    using juce::ToggleButton::ToggleButton;
+
+    void paintButton (juce::Graphics& g, bool hover, bool down) override
+    {
+        getLookAndFeel().drawTickBox (g, *this, 0, 4, 16, 16, getToggleState(), isEnabled(), hover, down);
+        g.setColour (findColour (textColourId));
+        g.setFont (13.0f);
+        g.drawText (getButtonText(), getLocalBounds().withTrimmedLeft (16), juce::Justification::centredLeft);
+    }
+};
+}
+
 void JC303Editor::setChannelCount (int count)
 {
     if (count < 1 || count > 128) return;
+    if (count == channels.size()) return;
+    const auto refreshAll = [this]
+    {
+        const bool selected = std::all_of (channels.begin(), channels.end(),
+                [] (const auto* channel) { return channel->getToggleState(); });
+        allChannels.setToggleState (selected, juce::dontSendNotification);
+    };
     while (channels.size() > count) channels.removeLast();
     while (channels.size() < count)
     {
         const int i = channels.size();
-        auto* button = channels.add (new juce::ToggleButton (juce::String (i + 1)));
+        auto* button = channels.add (new ChannelToggle (juce::String (i + 1)));
         button->setWantsKeyboardFocus (false);
         button->setToggleState (i == 0, juce::dontSendNotification);
-        button->setBounds (i * 52, 0, 52, 24);
+        button->onClick = refreshAll;
         channelStrip.addAndMakeVisible (*button);
     }
-    channelStrip.setSize (count * 52, 24);
+    refreshAll();
+    int x = 0;
+    for (auto* button : channels)
+    {
+        const int width = 20 + 8 * button->getButtonText().length();
+        button->setBounds (x, 0, width, 24);
+        x += width;
+    }
+    channelStrip.setSize (x, 24);
 }
 
 void JC303Editor::requestMelody (bool mixxx, juce::String source)
@@ -1580,7 +1629,9 @@ seqGenerateButton->setBounds(seqGenerateButtonLocation.first, seqGenerateButtonL
     for (auto& deck : fromMixxx)
         deck.setBounds (imports.removeFromLeft (43).reduced (2, 4));
     fromFurnace.setBounds (imports.removeFromRight (122).reduced (2, 4));
-    channelView.setBounds (imports.reduced (6, 0));
+    auto channelArea = imports.reduced (6, 0);
+    allChannels.setBounds (channelArea.removeFromLeft (46).withHeight (24));
+    channelView.setBounds (channelArea);
 
     // step toggles, display LEDs(just above each toggle)and per-step accent and slide/tie
     // micro toggles (stacked below each toggle)

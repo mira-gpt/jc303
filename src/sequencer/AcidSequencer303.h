@@ -491,7 +491,7 @@ public:
     // =========================================================================
 
     // Replace all steps together; no flags from the old pattern carry over.
-    bool loadTextPattern (std::string_view text)
+    bool loadTextPattern (std::string_view text, bool preserveLength = false)
     {
         const auto pattern = PatternText303::parse (text);
         if (! pattern)
@@ -502,7 +502,8 @@ public:
         _redoCount = 0;
         clearStepDataInternal (true);
         decodeTextSteps (*pattern, _data.step);
-        _data.stepLength = SEQ303_DEFAULT_LENGTH;
+        if (! preserveLength)
+            _data.stepLength = SEQ303_DEFAULT_LENGTH;
         return true;
     }
 
@@ -553,6 +554,46 @@ public:
         if (! v)
             _data.step[step].tie = false;
     }
+    enum class StepField { Note, Accent, Slide };
+
+    void copyStepFieldToAllPatterns (int step, StepField field)
+    {
+        if (step < 0 || step >= SEQ303_STEP_MAX) return;
+        constexpr int width = PatternText303::stepsPerRow;
+        juce::SpinLock::ScopedLockType lock (_dataLock);
+        const auto source = _data.step[step];
+        pushSnapshot (_undo, _undoCount);
+        _redoCount = 0;
+        for (int i = step % width; i < SEQ303_STEP_MAX; i += width)
+        {
+            if (i == step) continue;
+            auto& target = _data.step[i];
+            switch (field)
+            {
+                case StepField::Note:
+                    target.note = source.note;
+                    target.rest = source.rest;
+                    target.reverse = ! source.rest && source.reverse;
+                    if (! target.rest) target.tie = false;
+                    break;
+                case StepField::Accent:
+                    target.accent = source.accent;
+                    target.mute = source.mute;
+                    break;
+                case StepField::Slide:
+                    // This control represents a tie on rests and a slide on notes.
+                    if (target.rest)
+                        target.tie = source.rest ? source.tie : (source.slide || source.hammer);
+                    else
+                    {
+                        target.slide = source.rest ? source.tie : source.slide;
+                        target.hammer = ! source.rest && source.hammer;
+                    }
+                    break;
+            }
+        }
+    }
+
     /** setAccent(step, state) */
     void setAccent (int step, bool v) { juce::SpinLock::ScopedLockType lk(_dataLock); _data.step[step].accent = v; if (v) _data.step[step].mute = false; }
     /** setSlide(step, state) */

@@ -15,6 +15,7 @@ public:
 
     // Shift-click calls onShiftClick instead of toggling, when set
     std::function<void()> onShiftClick;
+    std::function<void()> onRightClick;
 
     // Lit frame shows red while the secondary state is set
     void setSecondary(bool on)
@@ -46,6 +47,11 @@ public:
 
     void mouseUp(const juce::MouseEvent& event) override
     {
+        if (event.mods.isRightButtonDown() && onRightClick)
+        {
+            onRightClick();
+            return;
+        }
         if (event.mods.isShiftDown() && onShiftClick)
         {
             onShiftClick();
