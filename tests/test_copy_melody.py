@@ -10,6 +10,47 @@ import unittest
 
 
 class CopyMelodyTest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('JC303_NATIVE_TEST'), 'set JC303_NATIVE_TEST to melody_import_test')
+    def test_native_sockets(self):
+        def native(source, reply, number=2, slots=1):
+            kind = socket.SOCK_SEQPACKET if source == 'furnace' else socket.SOCK_STREAM
+            with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, kind) as server:
+                path = Path(tmp) / (source + '.sock')
+                server.bind(str(path))
+                path.chmod(0o600)
+                server.listen()
+                server.settimeout(3)
+                env = dict(os.environ, JC303_PATTERN_DIR=tmp, DJ_CONTROL_GID='')
+                for key in ('MIXXX_LOCAL_SOCKET', 'FURNACE_CONTROL_DIR'):
+                    env.pop(key, None)
+                cmd = [os.environ['JC303_NATIVE_TEST'], source, str(number), str(slots)]
+                with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, text=True) as proc:
+                    client, _ = server.accept()
+                    with client:
+                        request = client.recv(160)
+                        client.sendall(reply.encode())
+                    result = proc.communicate(timeout=3)[0].strip()
+                    self.assertEqual(proc.returncode, 0)
+                    return request, result
+
+        for slots in (1, 4, 8):
+            notes = [108, -1, 112, -1] * (slots * 4)
+            cmd, result = native('furnace', 'ok ' + ' '.join(map(str, notes)), '1,4', slots)
+            self.assertEqual(cmd, f'melodybank {slots} 1001'.encode())
+            self.assertEqual(result, 'OK ' + '|'.join([' - '.join(['C1 0 E1 0'] * 4)] * slots))
+        with tempfile.TemporaryDirectory() as tmp:
+            track = tmp + '/sample'
+            deck = dict(deck=2, loaded=True, playing=True, track_bpm=120, path=track, position_us=19100000)
+            reply = json.dumps(dict(v=1, ok=True, decks=[deck])) + '\n'
+            notes = [dict(start_s=i/10, end_s=i/10+.16, midi_note=48+i%19) for i in range(3000)]
+            for grid in ([], [100000 + i*510000 for i in range(41)]):
+                Path(track + '.mixxx.json').write_text(json.dumps(dict(
+                    version=1, notes=notes, bar_grid=dict(beat_timestamps_us=grid))))
+                for slots in (1, 4, 8):
+                    cmd, result = native('mixxx', reply, slots=slots)
+                    self.assertEqual(cmd, b'watch_visuals\n')
+                    self.assertEqual(result, self.run_source('mixxx', reply, slots=slots))
+
     def run_source(self, source, reply, number=2, slots=None):
         if slots is None:
             slots = 4 if source == 'furnace' else 1
@@ -97,13 +138,19 @@ class CopyMelodyTest(unittest.TestCase):
                 return json.dumps(dict(v=1, ok=True, decks=items)) + '\n'
             pair = decks(dict(deck, path=track + '-other'), dict(deck, deck=2))
             self.assertEqual(self.run_source('mixxx', pair),
-                             'OK ' + ' - '.join(['C1 C1 C1 C1'] * 4))
+                             'OK ' + ' - '.join(['C1 0 C1 0'] * 4))
             Path(track + '.mixxx.json').write_text(json.dumps({
                 'version': 1, 'notes': [
                     dict(midi_note=60, start_s=.5, end_s=.625),
                     dict(midi_note=64, start_s=1.5, end_s=1.625)]}))
             self.assertEqual(self.run_source('mixxx', pair),
-                             'OK E1 E1 E1 E1 - C1 C1 C1 C1 - C1 C1 C1 C1 - E1 E1 E1 E1')
+                             'OK E1 0 E1 0 - C1 0 C1 0 - C1 0 C1 0 - E1 0 E1 0')
+            Path(track + '.mixxx.json').write_text(json.dumps({
+                'version': 1, 'notes': [
+                    dict(midi_note=60, start_s=0, end_s=.125),
+                    dict(midi_note=64, start_s=.125, end_s=.25)]}))
+            self.assertEqual(self.run_source('mixxx', pair),
+                             'OK C1 0 E1 0 - E1 0 E1 0 - E1 0 E1 0 - E1 0 E1 0')
             Path(track + '.mixxx.json').write_text(json.dumps({'version': 1, 'notes': []}))
             self.assertEqual(self.run_source('mixxx', pair), 'No notes')
             self.assertEqual(self.run_source('mixxx', pair, 0), 'COUNT 2')
@@ -127,6 +174,6 @@ class CopyMelodyTest(unittest.TestCase):
                 for count in (2, 4, 8):
                     rows = copy_at(starts[9]+100_000, count).removeprefix('OK ').split('|')
                     for row in rows:
-                        self.assertEqual(row.replace(' - ', ' ').split(), [row.split()[0]] * 16)
+                        self.assertEqual(row.replace(' - ', ' ').split(), [row.split()[0], '0'] * 8)
                     self.assertEqual([row.split()[0] for row in rows],
                                      'C#1 D1 D#1 E1 F1 F#1 G1 G#1'.split()[-count:])

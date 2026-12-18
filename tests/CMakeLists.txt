@@ -13,6 +13,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 # Sequencer tests run against the real JUCE core modules (no stubs).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(melody_import_test melody_import_test.cpp)
+    target_compile_features(melody_import_test PRIVATE cxx_std_17)
+    target_compile_definitions(melody_import_test PRIVATE JUCE_USE_CURL=0)
+    target_link_libraries(melody_import_test PRIVATE juce::juce_core)
+    add_test(NAME melody_import_test COMMAND melody_import_test)
+endif()
+
 juce_add_console_app(sequencer_test PRODUCT_NAME "sequencer_test")
 target_sources(sequencer_test PRIVATE sequencer_test.cpp)
 target_compile_features(sequencer_test PRIVATE cxx_std_17)

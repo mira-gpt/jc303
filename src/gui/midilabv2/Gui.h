@@ -39,7 +39,9 @@ public:
 private:
     std::array<bool, SeqNoteKeys::keys.size()> computerNoteHeld {};
     bool spaceHeld = false;
-    juce::Slider* createKnob(const juce::String& knobType, bool useModLookAndFeel = false, const juce::String& label = "");
+    using KnobAction = std::function<void(juce::Slider&, bool)>;
+    juce::Slider* createKnob(const juce::String& knobType, bool useModLookAndFeel = false,
+                             const juce::String& label = "", KnobAction rightClick = {});
     juce::Slider* createModKnob(const juce::String& label);
     AssignableSlider* createAssignableSlider(const juce::String& label, juce::Label*& labelOut);
     SwitchButton* createSwitch();
@@ -132,10 +134,12 @@ private:
     juce::TextButton numberedSync { "Sync" };
     juce::TextButton quickClock { "Clock: Internal" };
     struct Phones;
-    std::unique_ptr<Phones> phones;
+    std::shared_ptr<Phones> phones;
     juce::TextButton phonesButton { "Phones" }, phonesMenu { "v" };
     void choosePhones();
     void togglePhones();
+    void closePhones();
+    void updatePhones();
     std::array<juce::TextButton, 4> fromMixxx;
     juce::TextButton fromFurnace { "Copy Furnace" };
     juce::Label melodyStatus;
@@ -156,17 +160,6 @@ private:
     juce::TooltipWindow tooltipWindow { this, 700 };
 
     // declare the attchaments
-    // Tuning knob right-click: load a .tun file or reset to 12-TET
-    struct KnobMenuMouse : juce::MouseListener
-    {
-        std::function<void()> onMenu;
-        void mouseDown(const juce::MouseEvent& e) override
-        {
-            if (e.mods.isPopupMenu())
-                onMenu();
-        }
-    };
-    KnobMenuMouse tuningKnobMouse;
     juce::Label* tuningScaleLabel;
     std::unique_ptr<juce::FileChooser> tuningFileChooser;
     juce::TextButton patternMenu { "Patterns" };

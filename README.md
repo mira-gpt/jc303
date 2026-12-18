@@ -311,13 +311,14 @@ transport, loop length and volume unchanged. Empty phrases and errors leave slot
   Effects are not copied.
   The lowest numbered checked channel with a note wins each step. The list
   refreshes when the standalone window gains keyboard focus. Scroll horizontally
-  for more channels. A change of order during the read cancels the import.
+  for more channels. One `melodybank` request reads every selected channel
+  from the same Furnace order, even for an eight-pattern loop.
 
 These buttons use the local DJ sockets in `JC303_PATTERN_DIR` (overrides:
 `MIXXX_LOCAL_SOCKET`, `FURNACE_CONTROL_DIR`) and respect `DJ_CONTROL_GID`.
-Build with `-DJC303_MELODY_PYTHON=/path/to/python3` pointing to an interpreter
-with PyGDO dependencies. Keep the helper in `tools/` and the PyGDO checkout
-alongside the JC303 project, or install the corresponding PyGDO audio module.
+The Linux editor reads both sources directly over local sockets on a worker
+thread. No Python or PyGDO installation is required. Use a matching Furnace
+build with `melodybank` support. Mixxx imports leave every other step empty.
 
 ### Keyboard controls
 

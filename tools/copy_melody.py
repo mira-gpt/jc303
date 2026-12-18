@@ -71,10 +71,10 @@ def copy(source, number, slots=1):
     if source == 'mixxx':
         held = next(n for n in reversed(phrase.steps) if n is not None)
         filled = []
-        for note in phrase.steps:
+        for index, note in enumerate(phrase.steps):
             if note is not None:
                 held = note
-            filled.append(held)
+            filled.append(held if index % 2 == 0 else None)
         phrase = replace(phrase, steps=tuple(filled))
     return 'OK ' + '|'.join(phrase.acid_rows())
 
