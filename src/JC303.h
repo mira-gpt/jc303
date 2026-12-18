@@ -192,6 +192,20 @@ public:
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
 
+    struct HeadphoneFeed
+    {
+        explicit HeadphoneFeed (int capacity, double rate)
+            : samples (1, capacity), fifo (capacity), sampleRate (rate) {}
+        juce::AudioBuffer<float> samples;
+        juce::AbstractFifo fifo;
+        const double sampleRate;
+    };
+    void routeHeadphones (HeadphoneFeed* feed)
+    {
+        const juce::ScopedLock lock (getCallbackLock());
+        headphoneFeed = feed;
+    }
+
     void setDevilMod(bool mode);
 
     // Bipolar (-1..1) parameters: a centre detent snaps |v| < bipolarDetentZone to exactly 0 and the rest of the travel
@@ -421,6 +435,7 @@ private:
     std::atomic<float>* accent = nullptr;
     std::atomic<float>* volume = nullptr;
     juce::SmoothedValue<float> masterGain { 1.0f };
+    HeadphoneFeed* headphoneFeed = nullptr;
     std::atomic<float>* reverseGate = nullptr;
     // MODs
     std::atomic<float>* switchModState = nullptr;

@@ -28,8 +28,48 @@ public:
         return last >= 0.0 && sample - last > (ready() ? (maxInterval + 0.5) * period : sampleRate * 0.25);
     }
 
-    bool receive (double sample, double sampleRate) noexcept
+    bool receive (double sample, double sampleRate, bool marker = false, bool consecutive = false) noexcept
     {
+        const double minPeriod = sampleRate * 60.0 / (400.0 * pulsesPerBeat);
+        const double maxPeriod = sampleRate * 60.0 / (20.0 * pulsesPerBeat);
+        ++rawPulses;
+        if (marker)
+        {
+            // A whole audio buffer can arrive at once. Trust the packet count
+            // only when successive numbered beats confirm exactly 24 clocks.
+            const double measured = (sample - markerSample) / pulsesPerBeat;
+            const bool confirmed = consecutive && markerSample >= 0 && rawPulses == pulsesPerBeat
+                && measured >= minPeriod && measured <= maxPeriod;
+            rawPulses = 0;
+            markerSample = sample;
+            if (confirmed && (batched || sawEarlyPacket))
+            {
+                pulseIndex = markerPulse + pulsesPerBeat;
+                markerPulse = pulseIndex;
+                period = batched ? period + 0.25 * (measured - period) : measured;
+                phase = batched ? 0.5 * (phase + period + sample) : sample;
+                last = sample;
+                batched = true;
+                sawEarlyPacket = false;
+                return true;
+            }
+            if (batched)
+            {
+                // Resume the ordinary PLL without pre-batch timing history.
+                intervals.fill (0);
+                intervalPulses.fill (0);
+                elapsedSum = pulseSum = 0;
+                batched = false;
+            }
+            sawEarlyPacket = false;
+        }
+        if (batched)
+        {
+            ++pulseIndex;
+            phase += period;
+            last = sample;
+            return true;
+        }
         if (last < 0.0)
         {
             last = phase = sample;
@@ -37,10 +77,12 @@ public:
         }
 
         const double delta = sample - last;
-        const double minPeriod = sampleRate * 60.0 / (400.0 * pulsesPerBeat);
-        const double maxPeriod = sampleRate * 60.0 / (20.0 * pulsesPerBeat);
         if (delta < minPeriod * 0.5 || (ready() && delta < period * 0.45))
+        {
+            sawEarlyPacket = true;
+            if (marker) markerPulse = pulseIndex;
             return false; // duplicate or implausibly early packet
+        }
 
         if (! ready())
         {
@@ -68,6 +110,7 @@ public:
             pulseIndex += pulses;
         }
         last = sample;
+        if (marker) markerPulse = pulseIndex;
         return true;
     }
 
@@ -76,6 +119,9 @@ private:
     double phase = 0.0;
     double period = 0.0;
     int64_t pulseIndex = 0;
+    int64_t markerPulse = 0, rawPulses = 0;
+    double markerSample = -1.0;
+    bool batched = false, sawEarlyPacket = false;
     std::array<double, 12> intervals {};
     std::array<long, 12> intervalPulses {};
     std::size_t intervalIndex = 0;

@@ -3,6 +3,7 @@
 // At 120 bpm one 16th-note step is 6000 samples and one 96-PPQN tick is 250.
 #include <JuceHeader.h>
 #include "AcidSequencer303.h"
+#include "PatternBank303.h"
 #include "../src/gui/shared/SeqNoteKeys.h"
 #include "../src/sequencer/MidiInputStatus303.h"
 
@@ -124,7 +125,30 @@ static void testClearPatternSlot()
 
 static void testPatternRowsAndMidiBarJoin()
 {
+    for (int slots = 1; slots <= 8; ++slots)
+    {
+        Rig loop;
+        loop.seq.setTrackLength (static_cast<uint8_t> (slots * 16));
+        CHECK (loop.seq.loadTextRows (1, "D1|D1|D1|D1|D1|D1|D1|D1", 8));
+        std::string phrase = "C1";
+        for (int i = 1; i < slots; ++i)
+            phrase += "|C1";
+        CHECK (loop.seq.loadTextRows (1, phrase, slots));
+        CHECK (loop.seq.getTrackLength() == slots * 16);
+        for (int i = 0; i < 8; ++i)
+            CHECK (loop.seq.getRawNote (i * 16) == (i < slots ? 36 : 38));
+        CHECK (loop.seq.undo());
+        for (int i = 0; i < 8; ++i)
+            CHECK (loop.seq.getRawNote (i * 16) == 38);
+    }
     Rig r;
+    CHECK (! r.seq.loadTextRows (6, "C1|D1|E1|F1", 4));
+    CHECK (! r.seq.loadTextRows (1, "C1|D1|E1", 4));
+    CHECK (! r.seq.loadTextRows (1, "C1|D1|E1|bad", 4));
+    CHECK (r.seq.loadTextRows (5, "C1|0|E1|F1", 4));
+    CHECK (r.seq.getRawNote (64) == 36 && ! r.seq.stepOn (80)
+           && r.seq.getRawNote (96) == 40 && r.seq.getRawNote (112) == 41);
+    CHECK (r.seq.undo() && ! r.seq.undo());
     CHECK (r.seq.loadTextRow (1, "C1"));
     CHECK (r.seq.loadTextRow (2, "D1"));
     CHECK (r.seq.loadTextRow (3, "E1"));
@@ -257,11 +281,57 @@ static void testComputerNotes()
     }
     for (int n = 24; n <= 127; ++n)
     {
-        const int next = SeqNoteKeys::cycle (n);
+        const int next = SeqNoteKeys::cycle (n, 1);
+        CHECK (SeqNoteKeys::cycle (next, -1) == n);
+        CHECK (SeqNoteKeys::cycle (SeqNoteKeys::cycle (n, -1), 1) == n);
         CHECK (next % 12 == n % 12);
         CHECK (next == n + 12 || (n > 115 && next >= 24 && next < 36));
         CHECK (next <= 127);
     }
+}
+
+static void testBatchedFurnaceJoin()
+{
+    Rig r;
+    r.seq.setTrackLength (64);
+    for (int step = 0; step < 64; ++step)
+        r.step (step, 36 + step);
+    r.seq.setNumberedSync (true);
+
+    // Join mid-song without Start. At 125 BPM Furnace sends 882-sample
+    // pulses together at 1024-sample callback boundaries (44.1 -> 48 kHz).
+    int p = 0;
+    while (r.pos < 12 * 23040 - 256)
+    {
+        juce::MidiBuffer midi;
+        while (true)
+        {
+            const int at = static_cast<int> (std::lround ((p * 882 / 1024) * 1024.0 * 48000 / 44100));
+            if (at >= r.pos + 256) break;
+            const int offset = static_cast<int> (at - r.pos);
+            if (p % 24 == 0)
+            {
+                const uint8_t beat = static_cast<uint8_t> ((12 + p / 24) % 16 + 1);
+                const uint8_t marker[] {0xf0, 0x7d, 0x4d, 0x31, beat, 16, 0xf7};
+                midi.addEvent (marker, sizeof (marker), offset);
+            }
+            midi.addEvent (juce::MidiMessage::midiClock(), offset);
+            ++p;
+        }
+        r.seq.processBlock (midi, 256, false, 0.0, 125.0);
+        r.pos += 256;
+        if (r.pos >= 24000)
+            CHECK (r.seq.isNumberedSyncLocked() && r.seq.isRunning());
+    }
+    const auto notes = r.ons();
+    CHECK (notes.size() >= 44);
+    for (int i = 0; i < 44 && i < static_cast<int> (notes.size()); ++i)
+    {
+        CHECK (notes[i].note == 36 + (52 + i) % 64);
+        CHECK (std::abs (notes[i].at - (23040L + i * 5760L)) < 1800);
+    }
+    r.run (16000);
+    CHECK (! r.seq.isNumberedSyncLocked() && ! r.seq.isRunning());
 }
 
 static void testNumberedHoldover()
@@ -1442,14 +1512,54 @@ static void testMidiInputStatus()
     CHECK (! status.lights(10120).clock);
 }
 
+static void testPatternBank()
+{
+    AcidSequencer303 source, target;
+    TrackData303 data;
+    data.stepLength = 16;
+    for (int i = 0; i < SEQ303_STEP_MAX; ++i)
+    {
+        data.step[i].note = static_cast<uint8_t> (i);
+        data.step[i].rest = (i % 5 == 0);
+        data.step[i].accent = (i % 2 == 1);
+        data.step[i].slide = (i % 4 >= 2);
+    }
+    data.step[127].voice.drive = PatternText303::Drive::On;
+    source.loadTrackData (data);
+    const auto bank = PatternBank303::encode (source);
+    const auto original = PatternBank303::encode (target);
+    const auto length = target.getTrackLength();
+    CHECK (PatternBank303::load (target, bank));
+    CHECK (target.getTrackLength() == length);
+    CHECK (PatternBank303::encode (target) == bank);
+    for (int i = 0; i < SEQ303_STEP_MAX; ++i)
+    {
+        const auto& step = target.getTrackData().step[i];
+        CHECK (step.note == i && step.rest == data.step[i].rest);
+        CHECK (step.accent == data.step[i].accent && step.slide == data.step[i].slide);
+    }
+    CHECK (target.undo());
+    CHECK (PatternBank303::encode (target) == original);
+    auto bad = bank;
+    bad[bad.getSize() - 1] = 9;
+    CHECK (!PatternBank303::load (target, bad));
+    bad.setSize (bad.getSize() - 1);
+    CHECK (!PatternBank303::load (target, bad));
+    CHECK (PatternBank303::encode (target) == original);
+    CHECK (target.redo());
+    CHECK (PatternBank303::encode (target) == bank);
+}
+
 int main()
 {
+    testPatternBank();
     testMidiInputStatus();
     testTextPattern();
     testClearPatternSlot();
     testPatternRowsAndMidiBarJoin();
     testNumberedMidiSync();
     testNumberedHoldover();
+    testBatchedFurnaceJoin();
     testComputerNotes();
     testNumberedMarkerRecovery();
     testMidiBeatPllTempoChange();

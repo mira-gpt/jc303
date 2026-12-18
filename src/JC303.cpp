@@ -2478,6 +2478,18 @@ void JC303::processBlock (juce::AudioBuffer<float>& buffer,
     else
         masterGain.applyGain (buffer.getWritePointer (0), numSamples);
 
+    if (auto* feed = headphoneFeed)
+    {
+        if (feed->sampleRate == getSampleRate())
+        {
+            const auto write = feed->fifo.write (numSamples);
+            feed->samples.copyFrom (0, write.startIndex1, buffer, 0, 0, write.blockSize1);
+            feed->samples.copyFrom (0, write.startIndex2, buffer, 0, write.blockSize1, write.blockSize2);
+        }
+        buffer.clear();
+        return;
+    }
+
     // copy mono channel to stereo
     for (int ch = 1; ch < buffer.getNumChannels(); ++ch)
         buffer.copyFrom(ch, 0, buffer, 0, 0, numSamples);

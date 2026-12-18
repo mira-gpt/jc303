@@ -1,4 +1,110 @@
 #include "Gui.h"
+#include "../../sequencer/PatternBank303.h"
+#ifdef JC303_HEADPHONES
+ #include <SDL2/SDL.h>
+#endif
+
+struct JC303Editor::Phones
+{
+   #ifdef JC303_HEADPHONES
+    const juce::File config = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+                                  .getChildFile ("JC303.headphones");
+    juce::String name = config.loadFileAsString();
+    SDL_AudioDeviceID device = 0;
+    bool ready = SDL_InitSubSystem (SDL_INIT_AUDIO) == 0;
+    std::unique_ptr<JC303::HeadphoneFeed> feed;
+
+    ~Phones()
+    {
+        if (device != 0) SDL_CloseAudioDevice (device);
+        if (ready) SDL_QuitSubSystem (SDL_INIT_AUDIO);
+    }
+
+    static void render (void* data, Uint8* bytes, int length)
+    {
+        auto& stream = *static_cast<JC303::HeadphoneFeed*> (data);
+        auto* out = reinterpret_cast<float*> (bytes);
+        const int frames = length / static_cast<int> (2 * sizeof (float));
+        const auto read = stream.fifo.read (frames);
+        const auto* src = stream.samples.getReadPointer (0);
+        for (int i = 0; i < frames; ++i)
+        {
+            const float sample = i < read.blockSize1 ? src[read.startIndex1 + i]
+                : i < read.blockSize1 + read.blockSize2 ? src[read.startIndex2 + i - read.blockSize1] : 0.f;
+            out[2*i] = out[2*i+1] = sample;
+        }
+    }
+   #endif
+};
+
+#ifdef JC303_HEADPHONES
+void JC303Editor::choosePhones()
+{
+    if (phones->device != 0) return;
+    juce::PopupMenu menu;
+    menu.addSectionHeader ("Headphone output");
+    juce::StringArray names;
+    for (int i = 0; i < SDL_GetNumAudioDevices (0); ++i)
+        if (auto* name = SDL_GetAudioDeviceName (i, 0))
+        {
+            const auto label = juce::String::fromUTF8 (name);
+            names.add (label);
+            menu.addItem (names.size(), label, true, label == phones->name);
+        }
+    if (names.isEmpty()) menu.addItem (1, "No devices available", false);
+    juce::Component::SafePointer<JC303Editor> editor (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&phonesMenu),
+        [editor, names] (int id)
+        {
+            if (editor == nullptr || id <= 0 || id > names.size()) return;
+            auto& output = *editor->phones;
+            output.name = names[id - 1];
+            output.config.replaceWithText (output.name);
+            editor->phonesButton.setTooltip ("Headphones: " + output.name);
+        });
+}
+
+void JC303Editor::togglePhones()
+{
+    if (phones->device != 0)
+    {
+        processorRef.routeHeadphones (nullptr);
+        SDL_CloseAudioDevice (phones->device);
+        phones->device = 0;
+        phones->feed.reset();
+    }
+    else
+    {
+        if (phones->name.isEmpty()) return choosePhones();
+        const auto rate = processorRef.getSampleRate();
+        if (rate <= 0) return;
+        phones->feed = std::make_unique<JC303::HeadphoneFeed> (
+            4 * juce::jmax (512, processorRef.getBlockSize()) + 1, rate);
+        SDL_AudioSpec spec {};
+        spec.freq = juce::roundToInt (rate);
+        spec.format = AUDIO_F32SYS;
+        spec.channels = 2;
+        spec.samples = 512;
+        spec.callback = Phones::render;
+        spec.userdata = phones->feed.get();
+        phones->device = SDL_OpenAudioDevice (phones->name.toRawUTF8(), 0, &spec, nullptr, 0);
+        if (phones->device == 0)
+        {
+            phones->feed.reset();
+            melodyStatus.setText ("Phones unavailable", juce::dontSendNotification);
+            return;
+        }
+        // Prime one callback of silence to absorb scheduling jitter between devices.
+        phones->feed->samples.clear();
+        phones->feed->fifo.finishedWrite (juce::jmax (512, processorRef.getBlockSize()));
+        processorRef.routeHeadphones (phones->feed.get());
+        SDL_PauseAudioDevice (phones->device, 0);
+    }
+    phonesButton.setToggleState (phones->device != 0, juce::dontSendNotification);
+    phonesMenu.setEnabled (phones->device == 0);
+    melodyStatus.setText (phones->device ? "Headphones only" : "Main output", juce::dontSendNotification);
+}
+#endif
 
 namespace
 {
@@ -242,7 +348,65 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
                                             != AcidSequencer303::SyncMode::Internal);
     };
     if (processorRef.wrapperType == juce::AudioProcessor::wrapperType_Standalone)
+    {
         addAndMakeVisible (quickClock);
+       #ifdef JC303_HEADPHONES
+        phones = std::make_unique<Phones>();
+        phonesButton.setWantsKeyboardFocus (false);
+        phonesMenu.setWantsKeyboardFocus (false);
+        phonesButton.setTooltip ("Headphones: " + phones->name);
+        phonesMenu.setTooltip ("Choose headphone output");
+        phonesButton.onClick = [this] { togglePhones(); };
+        phonesMenu.onClick = [this] { choosePhones(); };
+        addAndMakeVisible (phonesButton);
+        addAndMakeVisible (phonesMenu);
+       #endif
+        patternMenu.setWantsKeyboardFocus (false);
+        patternMenu.onClick = [this]
+        {
+            juce::PopupMenu menu;
+            menu.addItem (1, "Import patterns 1-8...");
+            menu.addItem (2, "Export patterns 1-8...");
+            const juce::Component::SafePointer<JC303Editor> editor (this);
+            menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&patternMenu),
+                    [editor] (int choice)
+                    {
+                        if (editor != nullptr && choice != 0) editor->choosePatterns (choice == 2);
+                    });
+        };
+       #ifdef JC303_MELODY_SCRIPT
+        importHeight = 34;
+        for (int i = 0; i < 4; ++i)
+        {
+            auto& button = fromMixxx[i];
+            button.setButtonText ("D" + juce::String (i + 1));
+            button.setTooltip ("Copy completed bars from Mixxx deck " + juce::String (i + 1)
+                               + " into slots 1 through loop length. Ctrl+Z to undo.");
+            button.onClick = [this, i] { requestMelody (true, juce::String (i + 1)); };
+            button.setWantsKeyboardFocus (false);
+            addAndMakeVisible (button);
+        }
+        fromFurnace.setTooltip ("Merge checked channels into slots 1 through LoopLen. Lowest channel wins ties. Ctrl+Z to undo.");
+        fromFurnace.setWantsKeyboardFocus (false);
+        fromFurnace.onClick = [this]
+        {
+            juce::StringArray selected;
+            for (auto* channel : channels)
+                if (channel->getToggleState()) selected.add (channel->getButtonText());
+            if (selected.isEmpty())
+                melodyStatus.setText ("Select a channel", juce::dontSendNotification);
+            else
+                requestMelody (false, selected.joinIntoString (","));
+        };
+        channelView.setViewedComponent (&channelStrip, false);
+        channelView.setScrollBarsShown (false, true);
+        channelView.setScrollBarThickness (9);
+        addAndMakeVisible (channelView);
+        addAndMakeVisible (fromFurnace);
+        addAndMakeVisible (melodyStatus);
+        setChannelCount (4);
+       #endif
+    }
 
     // sequencer step toggles (note/rest editing) and click-to-select display LEDs
     for (int i = 0; i < SEQ303_STEP_MAX; ++i)
@@ -430,12 +594,13 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
         updateKeyboardForSelectedStep();
     };
 
-    seqKeyboard->onCycleOctave = [this]
+    seqKeyboard->onCycleOctave = [this] (int direction)
     {
         auto& seq = processorRef.getSequencer();
-        const int next = SeqNoteKeys::cycle (seq.getRawNote (selectedStep));
+        const int next = SeqNoteKeys::cycle (seq.getRawNote (selectedStep), direction);
         seq.setStepData (selectedStep, static_cast<uint8_t> (next));
         seqKeyboard->setStartNote (next / 12 * 12);
+        grabKeyboardFocus();
         updateKeyboardForSelectedStep();
     };
 
@@ -480,7 +645,7 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
     // Make sure that before the constructor has finished, you've set the
     // editor's size to whatever you need it to be.
     setWantsKeyboardFocus(true);
-    setSize (930, panelHeight + statusHeight);
+    setSize (930, panelHeight + statusHeight + importHeight);
     showPatternSlot (0);
     startTimer(30);
 }
@@ -488,12 +653,87 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
 JC303Editor::~JC303Editor()
 {
     stopTimer();
+    if (phones) processorRef.routeHeadphones (nullptr);
     // Deleting the menu page is what unregisters its parameter listeners. Leaked, it kept
     // receiving parameter changes after the window closed, and its actions called into this
     // editor once it was freed: a segfault in process() at the next host parameter event.
     menuPage.reset();
     tuningSlider->removeMouseListener(&tuningKnobMouse);
 }
+
+#ifdef JC303_MELODY_SCRIPT
+void JC303Editor::setChannelCount (int count)
+{
+    if (count < 1 || count > 128) return;
+    while (channels.size() > count) channels.removeLast();
+    while (channels.size() < count)
+    {
+        const int i = channels.size();
+        auto* button = channels.add (new juce::ToggleButton (juce::String (i + 1)));
+        button->setWantsKeyboardFocus (false);
+        button->setToggleState (i == 0, juce::dontSendNotification);
+        button->setBounds (i * 52, 0, 52, 24);
+        channelStrip.addAndMakeVisible (*button);
+    }
+    channelStrip.setSize (count * 52, 24);
+}
+
+void JC303Editor::requestMelody (bool mixxx, juce::String source)
+{
+    const int slots = source == "0" ? 0
+        : (processorRef.getSequencer().getTrackLength() + PatternText303::stepsPerRow - 1) / PatternText303::stepsPerRow;
+    if (slots)
+    {
+        for (auto& deck : fromMixxx) deck.setEnabled (false);
+        fromFurnace.setEnabled (false);
+        melodyStatus.setText ("Reading...", juce::dontSendNotification);
+    }
+    const juce::Component::SafePointer<JC303Editor> editor (this);
+    if (! juce::Thread::launch ([editor, mixxx, slots, source]
+    {
+        juce::ChildProcess child;
+        juce::String result;
+        const juce::StringArray args { JC303_MELODY_PYTHON, "-I", "-B", JC303_MELODY_SCRIPT,
+                                       mixxx ? "mixxx" : "furnace", source, juce::String (slots) };
+        if (child.start (args, juce::ChildProcess::wantStdOut))
+        {
+            if (child.waitForProcessToFinish (5000))
+                result = child.readAllProcessOutput().trim();
+            else
+            {
+                child.kill();
+                child.waitForProcessToFinish (500);
+                result = "Timeout";
+            }
+        }
+        juce::MessageManager::callAsync ([editor, slots, result]
+        {
+            if (editor != nullptr)
+                editor->finishMelody (slots, result);
+        });
+    }))
+        finishMelody (slots, "Unavailable");
+}
+
+void JC303Editor::finishMelody (int slots, const juce::String& result)
+{
+    if (slots == 0)
+    {
+        if (result.startsWith ("COUNT ")) setChannelCount (result.substring (6).getIntValue());
+        return;
+    }
+    for (auto& deck : fromMixxx) deck.setEnabled (true);
+    fromFurnace.setEnabled (true);
+    auto label = result.isEmpty() || result.startsWith ("OK ") ? juce::String ("Read failed") : result;
+    if (slots > 0 && result.startsWith ("OK ") &&
+        processorRef.getSequencer().loadTextRows (1, result.substring (3).toStdString(), slots))
+    {
+        processorRef.updateHostDisplay (juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true));
+        label = slots == 1 ? juce::String ("To slot 1") : "Slots 1-" + juce::String (slots);
+    }
+    melodyStatus.setText (label, juce::dontSendNotification);
+}
+#endif
 
 bool JC303Editor::keyPressed (const juce::KeyPress& key)
 {
@@ -531,15 +771,35 @@ bool JC303Editor::keyPressed (const juce::KeyPress& key)
         }
     }
 
-    if (key != juce::KeyPress::spaceKey)
+    if (key.getKeyCode() != juce::KeyPress::spaceKey || mods.isCtrlDown()
+        || mods.isCommandDown() || mods.isAltDown())
         return false;
+
+    if (! mods.isShiftDown())
+    {
+        if (! spaceHeld)
+        {
+            spaceHeld = true;
+            auto& seq = processorRef.getSequencer();
+            const int current = seq.isRecOn() ? seq.getRecStep() : selectedStep;
+            const int length = seq.getTrackLength();
+            const int limit = current < length ? length : SEQ303_STEP_MAX;
+            const int next = current + 1 < limit ? current + 1 : 0;
+            const int slot = next / PatternText303::stepsPerRow;
+            if (slot != visibleSlot && seq.isRunning() && ! seq.isRecOn())
+                followSlot.setToggleState (false, juce::dontSendNotification);
+            showPatternSlot (slot);
+            selectStepFromSelector (next);
+        }
+        return true;
+    }
 
     // In a plugin host, space belongs to the host transport unless we run our own clock.
     const bool standalone = processorRef.wrapperType == juce::AudioProcessor::wrapperType_Standalone;
     if (! standalone && static_cast<int>(*valueTreeState.getRawParameterValue("seqSyncMode")) != 0)
         return false;
 
-    // Space drives the sequencer command channel, like the Play button: the
+    // Shift+Space drives the sequencer command channel, like the Play button: the
     // seqPlayState parameter can be stale when the host/note/MIDI started it.
     auto& seq = processorRef.getSequencer();
     if (seq.isRunning() || seq.isMidiJoinPending())
@@ -552,16 +812,23 @@ bool JC303Editor::keyPressed (const juce::KeyPress& key)
 bool JC303Editor::keyStateChanged (bool isKeyDown)
 {
     if (! isKeyDown)
+    {
+        if (! juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::spaceKey))
+            spaceHeld = false;
         for (size_t i = 0; i < computerNoteKeys.size(); ++i)
             if (! juce::KeyPress::isKeyCurrentlyDown (computerNoteKeys[i]))
                 computerNoteHeld[i] = false;
+    }
     return false;
 }
 
 void JC303Editor::focusOfChildComponentChanged (FocusChangeType)
 {
     if (! hasKeyboardFocus (true))
+    {
+        spaceHeld = false;
         computerNoteHeld.fill (false);
+    }
 }
 
 //==============================================================================
@@ -595,6 +862,7 @@ void JC303Editor::paint (juce::Graphics& g)
 
     g.setColour (juce::Colour (0xff222226));
     g.fillRect (status);
+    g.fillRect (0, panelHeight, getWidth(), importHeight);
     g.setColour (juce::Colour (0xff66666a));
     g.drawHorizontalLine (status.getY(), 0.0f, static_cast<float> (status.getWidth()));
 
@@ -637,6 +905,65 @@ void JC303Editor::mouseDown (const juce::MouseEvent& event)
     }
 }
 
+void JC303Editor::parentHierarchyChanged()
+{
+    juce::AudioProcessorEditor::parentHierarchyChanged();
+    if (processorRef.wrapperType != juce::AudioProcessor::wrapperType_Standalone) return;
+    if (auto* window = findParentComponentOfClass<juce::DocumentWindow>())
+    {
+        window->juce::Component::addAndMakeVisible (patternMenu);
+        patternMenu.setBounds (74, 6, 90, juce::jmax (18, window->getTitleBarHeight() - 8));
+    }
+}
+
+void JC303Editor::choosePatterns (bool save)
+{
+    using Browser = juce::FileBrowserComponent;
+    const auto folder = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
+    patternChooser = std::make_unique<juce::FileChooser> (
+            save ? "Export patterns 1-8" : "Import patterns 1-8",
+            save ? folder.getChildFile ("Patterns.jc303") : folder, "*.jc303");
+    const juce::Component::SafePointer<JC303Editor> editor (this);
+    const int flags = save ? Browser::saveMode | Browser::warnAboutOverwriting : Browser::openMode;
+    patternChooser->launchAsync (flags | Browser::canSelectFiles,
+            [editor, save] (const juce::FileChooser& chooser)
+            {
+                if (editor == nullptr) return;
+                auto file = chooser.getResult();
+                if (file == juce::File()) return;
+                auto& seq = editor->processorRef.getSequencer();
+                if (save)
+                {
+                    if (! file.hasFileExtension ("jc303"))
+                    {
+                        file = file.getSiblingFile (file.getFileName() + ".jc303");
+                        if (file.exists())
+                        {
+                            juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
+                                    "Export patterns", "File exists. Select the .jc303 file to overwrite it.");
+                            return;
+                        }
+                    }
+                    const auto bytes = PatternBank303::encode (seq);
+                    if (file.replaceWithData (bytes.getData(), bytes.getSize())) return;
+                }
+                else
+                {
+                    juce::MemoryBlock bytes;
+                    if (file.getSize() == PatternBank303::fileSize && file.loadFileAsData (bytes)
+                        && PatternBank303::load (seq, bytes))
+                    {
+                        editor->processorRef.updateHostDisplay (
+                                juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true));
+                        return;
+                    }
+                }
+                juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::WarningIcon,
+                        save ? "Export patterns" : "Import patterns",
+                        save ? "Cannot write pattern bank." : "Cannot read this .jc303 pattern bank.");
+            });
+}
+
 void JC303Editor::showTuningMenu()
 {
     juce::PopupMenu menu;
@@ -674,6 +1001,17 @@ void JC303Editor::resized()
 
 void JC303Editor::timerCallback()
 {
+   #ifdef JC303_HEADPHONES
+    if (phones && phones->device != 0 &&
+        (phones->feed->sampleRate != processorRef.getSampleRate()
+         || SDL_GetAudioDeviceStatus (phones->device) == SDL_AUDIO_STOPPED))
+        melodyStatus.setText ("Reconnect phones", juce::dontSendNotification);
+   #endif
+   #ifdef JC303_MELODY_SCRIPT
+    const bool active = importHeight && getTopLevelComponent()->hasKeyboardFocus (true);
+    if (active && !wasActive) requestMelody (false, "0");
+    wasActive = active;
+   #endif
     const auto lights = processorRef.getMidiInputLights();
     auto& seq = processorRef.getSequencer();
     const bool syncing = seq.getNumberedSync();
@@ -1166,6 +1504,17 @@ seqGenerateButton->setBounds(seqGenerateButtonLocation.first, seqGenerateButtonL
     auto statusControls = getLocalBounds().removeFromBottom (statusHeight);
     numberedSync.setBounds (statusControls.removeFromRight (110).reduced (5, 2));
     quickClock.setBounds (statusControls.removeFromRight (115).reduced (5, 2));
+    if (phones)
+    {
+        phonesMenu.setBounds (statusControls.removeFromRight (26).reduced (1, 2));
+        phonesButton.setBounds (statusControls.removeFromRight (76).reduced (1, 2));
+    }
+    melodyStatus.setBounds (statusControls.removeFromRight (phones ? 150 : 220));
+    auto imports = juce::Rectangle<int> (8, panelHeight, getWidth() - 16, importHeight);
+    for (auto& deck : fromMixxx)
+        deck.setBounds (imports.removeFromLeft (43).reduced (2, 4));
+    fromFurnace.setBounds (imports.removeFromRight (122).reduced (2, 4));
+    channelView.setBounds (imports.reduced (6, 0));
 
     // step toggles, display LEDs(just above each toggle)and per-step accent and slide/tie
     // micro toggles (stacked below each toggle)

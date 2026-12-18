@@ -38,6 +38,7 @@ public:
 
 private:
     std::array<bool, SeqNoteKeys::keys.size()> computerNoteHeld {};
+    bool spaceHeld = false;
     juce::Slider* createKnob(const juce::String& knobType, bool useModLookAndFeel = false, const juce::String& label = "");
     juce::Slider* createModKnob(const juce::String& label);
     AssignableSlider* createAssignableSlider(const juce::String& label, juce::Label*& labelOut);
@@ -130,6 +131,22 @@ private:
     juce::ToggleButton followSlot { "Follow" };
     juce::TextButton numberedSync { "Sync" };
     juce::TextButton quickClock { "Clock: Internal" };
+    struct Phones;
+    std::unique_ptr<Phones> phones;
+    juce::TextButton phonesButton { "Phones" }, phonesMenu { "v" };
+    void choosePhones();
+    void togglePhones();
+    std::array<juce::TextButton, 4> fromMixxx;
+    juce::TextButton fromFurnace { "Copy Furnace" };
+    juce::Label melodyStatus;
+    juce::Component channelStrip;
+    juce::Viewport channelView;
+    juce::OwnedArray<juce::ToggleButton> channels;
+    int importHeight = 0;
+    bool wasActive = false;
+    void setChannelCount (int count);
+    void requestMelody (bool mixxx, juce::String source);
+    void finishMelody (int slots, const juce::String& result);
     juce::Label loopLabel;
     juce::Slider loopLength;
     int selectedStep = 0;
@@ -152,6 +169,10 @@ private:
     KnobMenuMouse tuningKnobMouse;
     juce::Label* tuningScaleLabel;
     std::unique_ptr<juce::FileChooser> tuningFileChooser;
+    juce::TextButton patternMenu { "Patterns" };
+    std::unique_ptr<juce::FileChooser> patternChooser;
+    void parentHierarchyChanged() override;
+    void choosePatterns (bool save);
     void showTuningMenu();
     void chooseTuningFile();
 

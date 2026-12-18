@@ -17,8 +17,10 @@ namespace SeqNoteKeys
         return static_cast<int> (degree / 7) * 12 + scale[degree % 7];
     }
 
-    constexpr int cycle (int note)
+    constexpr int cycle (int note, int direction)
     {
+        if (direction < 0)
+            return note >= 36 ? note - 12 : 127 - (127 - note) % 12;
         return note + 12 <= 127 ? note + 12 : 24 + note % 12;
     }
 }

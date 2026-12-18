@@ -508,16 +508,33 @@ public:
 
     bool loadTextRow (int row, std::string_view text)
     {
-        if (row < 1 || row > PatternText303::rowCount)
+        return loadTextRows (row, text, 1);
+    }
+
+    bool loadTextRows (int row, std::string_view text, int count)
+    {
+        if (count < 1 || count > PatternText303::rowCount ||
+            row < 1 || row > PatternText303::rowCount - count + 1)
             return false;
-        const auto pattern = PatternText303::parse (text);
-        if (! pattern)
-            return false;
+        std::array<PatternText303::Steps, PatternText303::rowCount> patterns;
+        for (int i = 0; i < count; ++i)
+        {
+            const auto end = text.find ('|');
+            if ((end == std::string_view::npos) != (i == count - 1) || end == 0)
+                return false;
+            const auto pattern = PatternText303::parse (text.substr (0, end));
+            if (! pattern)
+                return false;
+            patterns[static_cast<size_t> (i)] = *pattern;
+            if (end != std::string_view::npos)
+                text.remove_prefix (end + 1);
+        }
         cancelTextChain();
         juce::SpinLock::ScopedLockType lock (_dataLock);
         pushSnapshot (_undo, _undoCount);
         _redoCount = 0;
-        decodeTextSteps (*pattern, _data.step + (row - 1) * PatternText303::stepsPerRow);
+        for (int i = 0; i < count; ++i)
+            decodeTextSteps (patterns[static_cast<size_t> (i)], _data.step + (row - 1 + i) * PatternText303::stepsPerRow);
         return true;
     }
 
@@ -991,6 +1008,15 @@ public:
 
     static constexpr size_t trackDataSize() { return sizeof (TrackData303); }
 
+    void replacePatterns (const TrackData303& bank)
+    {
+        cancelTextChain();
+        juce::SpinLock::ScopedLockType lock (_dataLock);
+        pushSnapshot (_undo, _undoCount);
+        _redoCount = 0;
+        std::copy_n (bank.step, SEQ303_STEP_MAX, _data.step);
+    }
+
     // =========================================================================
 private:
     // =========================================================================
@@ -1258,18 +1284,21 @@ private:
             _lastMidiClock = -1;
             return;
         }
-        if (! _numberedClock.receive (static_cast<double> (now), _sampleRate))
+        const auto fromMarker = now - _numberedMarkerTime;
+        const bool marked = _numberedMarkerTime >= 0 && fromMarker <= _sampleRate * 0.02
+            && (! _numberedClock.ready() || fromMarker <= _numberedClock.samplesPerTick() * 2.5);
+        const bool consecutive = marked && _numberedMarkerPulse >= 0 && _numberedCycle == _numberedMarkerCycle
+            && _numberedLastBeat % _numberedCycle + 1 == _numberedMarker;
+        _numberedMarkerTime = -1;
+        if (! _numberedClock.receive (static_cast<double> (now), _sampleRate, marked, consecutive))
             return;
         _lastMidiClock = now;
 
         const auto pulse = _numberedClock.pulse();
         const bool transportStart = _numberedStart;
         _numberedStart = false;
-        const auto fromMarker = now - _numberedMarkerTime;
-        if (_numberedMarkerTime < 0 || fromMarker > _sampleRate * 0.02
-            || (_numberedClock.ready() && fromMarker > _numberedClock.samplesPerTick() * 2.5))
+        if (! marked)
             return;
-        _numberedMarkerTime = -1;
 
         const auto distance = pulse - _numberedMarkerPulse;
         constexpr int perBeat = MidiBeatClock303::pulsesPerBeat;

@@ -40,3 +40,19 @@ target_sources("${PROJECT_NAME}"
         Presets.cpp
         ClapPresetDiscovery.cpp
 )
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(SDL2 QUIET CONFIG)
+    if(TARGET SDL2::SDL2 AND GUI_THEME STREQUAL "midilabv2")
+        target_link_libraries("${PROJECT_NAME}" PRIVATE "$<LINK_ONLY:SDL2::SDL2>")
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/gui/midilabv2/Gui.cpp"
+            TARGET_DIRECTORY "${PROJECT_NAME}" APPEND PROPERTY COMPILE_DEFINITIONS JC303_HEADPHONES=1)
+    endif()
+    find_program(JC303_MELODY_PYTHON python3)
+    if(JC303_MELODY_PYTHON)
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/gui/${GUI_THEME}/Gui.cpp"
+            TARGET_DIRECTORY "${PROJECT_NAME}" APPEND PROPERTY COMPILE_DEFINITIONS
+            JC303_MELODY_PYTHON="${JC303_MELODY_PYTHON}"
+            JC303_MELODY_SCRIPT="${PROJECT_SOURCE_DIR}/tools/copy_melody.py")
+    endif()
+endif()

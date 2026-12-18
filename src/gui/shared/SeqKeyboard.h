@@ -2,10 +2,7 @@
 
 #include <JuceHeader.h>
 
-// Playable keyboard, shared across GUI themes (same pattern as
-// MenuPage.h). Pure view/controller: it owns a MidiKeyboardState and reports
-// key presses through pluggable callbacks so a theme can later route them into
-// the JC303 engine / sequencer without any per-theme rework.
+// Pitch display with mouse octave controls. Note entry uses the computer keyboard.
 class SeqKeyboard  : public juce::Component,
                      public juce::MidiKeyboardStateListener
 {
@@ -18,7 +15,8 @@ public:
         keyboardState.addListener (this);
 
         keyboard.setAvailableRange (this->startNote, endNote());
-        keyboard.onCycle = [this] { if (onCycleOctave) onCycleOctave(); };
+        keyboard.onCycle = [this] (int direction) { if (onCycleOctave) onCycleOctave (direction); };
+        keyboard.setWantsKeyboardFocus (false);
         keyboard.setScrollButtonsVisible (false);
         keyboard.setOctaveForMiddleC (3); // DAW convention: MIDI 60 = C3, lowest step note 24 = C0
         keyboard.onWheel = [this] (const juce::MouseWheelDetails& wheel)
@@ -91,7 +89,7 @@ public:
     // note of the selected sequencer step. The keyboard octave has already moved
     // by the time this is called.
     std::function<void (int deltaSemitones)> onOctaveScroll;
-    std::function<void()> onCycleOctave;
+    std::function<void (int)> onCycleOctave;
 
     int  getStartNote() const { return startNote; }
     int endNote() const { return juce::jmin (127, startNote + 31); }
@@ -155,19 +153,19 @@ private:
         using juce::MidiKeyboardComponent::MidiKeyboardComponent;
 
         std::function<void (const juce::MouseWheelDetails&)> onWheel;
-        std::function<void()> onCycle;
+        std::function<void (int)> onCycle;
 
     private:
         bool mouseDownOnKey (int, const juce::MouseEvent& e) override
         {
-            if (! e.mods.isPopupMenu()) return true;
-            onCycle();
+            if (e.mods.isPopupMenu()) onCycle (-1);
+            else if (e.mods.isLeftButtonDown()) onCycle (1);
             return false;
         }
 
-        bool mouseDraggedToKey (int, const juce::MouseEvent& e) override
+        bool mouseDraggedToKey (int, const juce::MouseEvent&) override
         {
-            return ! e.mods.isPopupMenu();
+            return false;
         }
 
         void mouseWheelMove (const juce::MouseEvent&,

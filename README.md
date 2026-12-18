@@ -214,7 +214,7 @@ The overdrive is a neural model of a drive pedal or amp, fed by the 303:
 
 - **Pitch bend** spans one octave up and down (MIDI pitch wheel).
 - **Mod wheel** (MIDI CC 1) drives the first assignable mod knob directly; the knob on screen follows the wheel.
-- **Space bar** starts/stops the sequencer when the plugin runs its own clock (standalone, or `Sync Mode` = `Internal`). In a plugin with `Host` or `Midi Clock` sync, space is left to the host.
+- **Shift+Space** starts/stops the sequencer in standalone or internal clock mode. In a plugin with host or MIDI sync, Shift+Space is left to the host.
 - The sequencer sends its notes to the host on **MIDI channel 1**, so you can route them to another instrument.
 
 ## Step Sequencer
@@ -274,15 +274,60 @@ A blue accent toggle is a mute; a blue slide toggle is a hammer. Shift-clicking 
 
 With **Clock: Internal**, left-click the BPM readout in the status bar to add 1 BPM or right-click to subtract 1 BPM (20–300). The readout is not editable when following MIDI or the host.
 
+### Headphone monitoring
+
+In the Linux midilabv2 standalone build with SDL2, use the arrow next to
+**Phones** to choose a headphone device distinct from the main output.
+Click **Phones** to move the sound there, and click again to return to main.
+The volume knob applies to both. The device selection is saved, but monitoring
+starts off. The headphone output uses a separate buffer and adds some latency.
+
+### Pattern files
+
+In the standalone title bar, open **Patterns** next to **Options**. Export
+saves slots 1–8, including steps outside the current loop, to one `.jc303`
+file. Import replaces all eight slots as one undoable edit (Ctrl+Z).
+Notes, rests, accents, slides, ties, mute, hammer, reverse and per-step
+waveform/drive overrides travel with the bank. Loop length, tempo, sync,
+knob positions and audio settings are not part of the file.
+
 ### Seq keyboard
 
-- **Click a key** to set the note of the selected step.
+In the Linux standalone import row, click a deck or check Furnace channels
+and click **Copy Furnace**. Ctrl+Z undoes the entire replacement. Imports leave clock,
+transport, loop length and volume unchanged. Empty phrases and errors leave slots alone.
+
+- **D1–D4** copy the last N completed bars from the selected Mixxx deck's
+  `.mixxx.json` analysis into **slots 1–N**, oldest first. N is the loop length
+  at click time (1–8 patterns). The first grid beat starts bar one. Nothing
+  is replaced until N full bars have played.
+- **Copy Furnace** merges the checked channels of the current editor order
+  into **slots 1–N**, starting at row 0. N is LoopLen at click time (1–8).
+  Other slots are left untouched. Furnace maps the pattern to N × 16 steps
+  at four steps per beat, using Auto Stretch or the row highlight interval.
+  DblSpeed doubles the rows per step except in Lead, where the clock already
+  runs twice as fast. The current pattern repeats as needed. The first pitched
+  attack in each step wins; releases and raw frequencies are ignored.
+  Effects are not copied.
+  The lowest numbered checked channel with a note wins each step. The list
+  refreshes when the standalone window gains keyboard focus. Scroll horizontally
+  for more channels. A change of order during the read cancels the import.
+
+These buttons use the local DJ sockets in `JC303_PATTERN_DIR` (overrides:
+`MIXXX_LOCAL_SOCKET`, `FURNACE_CONTROL_DIR`) and respect `DJ_CONTROL_GID`.
+Build with `-DJC303_MELODY_PYTHON=/path/to/python3` pointing to an interpreter
+with PyGDO dependencies. Keep the helper in `tools/` and the PyGDO checkout
+alongside the JC303 project, or install the corresponding PyGDO audio module.
+
+### Keyboard controls
+
+- **Space** moves the edit or record cursor one step right without writing a note. It wraps at the loop end. Crossing rows during playback turns off Follow outside REC.
 - **Computer keyboard (German layout)**: `Y X C V B N M , . -` play
   `C D E F G A B C D E` (B natural = German H). One octave higher,
   `Q W E R T Z U I O P Ü +` play `C D E F G A B C D E F G`.
   Keys above MIDI 127 are ignored. With `REC` on, each press enters one note and
   advances one step; holding a key does not repeat it.
-- **Right-click the piano** to raise the selected note one octave, wrapping to its lowest octave at the MIDI limit. This does not advance the record cursor.
+- **Left-click the piano** to raise the selected note one octave, **right-click** to lower it. Both wrap at the pitch limits. Clicking or dragging never enters a new note or advances the record cursor.
 - **Mouse wheel over the keyboard** transposes the note of the selected step by one octave per notch (the octave of the keyboard follows the note).
 - In record mode the rec cursor is the target for both actions.
 

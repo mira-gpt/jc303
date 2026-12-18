@@ -1,0 +1,132 @@
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+
+class CopyMelodyTest(unittest.TestCase):
+    def run_source(self, source, reply, number=2, slots=None):
+        if slots is None:
+            slots = 4 if source == 'furnace' else 1
+        helper = Path(__file__).resolve().parents[1] / 'tools' / 'copy_melody.py'
+        kind = socket.SOCK_SEQPACKET if source == 'furnace' else socket.SOCK_STREAM
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, kind) as server:
+            path = Path(tmp) / (source + '.sock')
+            server.bind(str(path))
+            path.chmod(0o600)
+            server.listen()
+            server.settimeout(4)
+            requests = []
+
+            def serve():
+                for response in reply if isinstance(reply, list) else [reply]:
+                    client, _ = server.accept()
+                    with client:
+                        requests.append(client.recv(64))
+                        client.sendall(response.encode())
+
+            thread = threading.Thread(target=serve)
+            thread.start()
+            env = dict(os.environ, JC303_PATTERN_DIR=tmp, DJ_CONTROL_GID='',
+                       MIXXX_LOCAL_SOCKET='', FURNACE_CONTROL_DIR='')
+            output = subprocess.check_output([sys.executable, '-I', '-B', helper, source, str(number), str(slots)],
+                                             env=env, text=True, timeout=6)
+            thread.join(5)
+            if source == 'furnace':
+                commands = ['melody64', 'melody64next'] if slots > 4 else ['melody64']
+                expected = [f'{cmd} {i}'.encode() for i in sorted(map(int, str(number).split(',')))
+                            for cmd in commands]
+                self.assertEqual(requests, expected if number else [b'status'])
+            else:
+                self.assertEqual(requests, [b'watch_visuals\n' if number else b'status\n'])
+            return output.strip()
+
+    def test_tracker(self):
+        self.assertEqual(self.run_source('furnace', 'ok channels=11 order=0', 0), 'COUNT 11')
+        prefix = 'ok channel=2 order=0 row=0 notes='
+        notes = ['-'] * 64
+        self.assertEqual(self.run_source('furnace', prefix + ' '.join(notes)), 'No notes')
+        notes[0], notes[16], notes[63] = '108', '112', '120'
+        output = self.run_source('furnace', prefix + ' '.join(notes))
+        rows = output.removeprefix('OK ').split('|')
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(rows[0].startswith('C1 ') and rows[1].startswith('E1 '))
+        self.assertEqual(rows[2], '0 0 0 0 - 0 0 0 0 - 0 0 0 0 - 0 0 0 0')
+        self.assertTrue(rows[3].endswith(' C2'))
+        self.assertEqual(self.run_source('furnace', prefix + '108'), 'Unavailable')
+
+    def test_furnace_loop_length(self):
+        prefix = 'ok channel=2 order=0 row=0 notes='
+        def block(start):
+            return prefix + ' '.join(str(start + i//16) if i%16 == 0 else '-' for i in range(64))
+        for slots in range(1, 9):
+            replies = [block(108)] if slots <= 4 else [block(108), block(112)]
+            result = self.run_source('furnace', replies, slots=slots)
+            rows = result.removeprefix('OK ').split('|')
+            self.assertEqual([row.split()[0] for row in rows], 'C1 C#1 D1 D#1 E1 F1 F#1 G1'.split()[:slots])
+        tail = prefix + ' '.join(['-'] * 63 + ['108'])
+        self.assertEqual(self.run_source('furnace', tail, slots=3), 'No notes')
+        self.assertEqual(self.run_source('furnace', [block(108), 'error command'], slots=8), 'Unavailable')
+        self.assertEqual(self.run_source('furnace', [block(108), block(112).replace('order=0', 'order=1')],
+                                         slots=5), 'Order changed')
+
+    def test_merge(self):
+        def part(channel, order, notes):
+            return f'ok channel={channel} order={order} row=0 notes=' + ' '.join(
+                notes.get(i, '-') for i in range(64))
+        a = part(1, 0, {0: '108'})
+        b = part(4, 0, {0: '110', 63: '112'})
+        combined = part(2, 0, {0: '108', 63: '112'})
+        self.assertEqual(self.run_source('furnace', [a, b], '4,1'),
+                         self.run_source('furnace', combined))
+        self.assertEqual(self.run_source('furnace', [a, part(4, 1, {})], '1,4'), 'Order changed')
+        self.assertEqual(self.run_source('furnace', [a, 'error channel'], '1,4'), 'Unavailable')
+
+    def test_deck(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            track = tmp + '/sample'
+            Path(track + '.mixxx.json').write_text(json.dumps({
+                'version': 1, 'notes': [{'midi_note': 60, 'start_s': .5, 'end_s': .625}]}))
+            deck = dict(deck=1, loaded=True, playing=True, track_bpm=120, position_us=2_250_000, path=track)
+            def decks(*items):
+                return json.dumps(dict(v=1, ok=True, decks=items)) + '\n'
+            pair = decks(dict(deck, path=track + '-other'), dict(deck, deck=2))
+            self.assertEqual(self.run_source('mixxx', pair),
+                             'OK ' + ' - '.join(['C1 C1 C1 C1'] * 4))
+            Path(track + '.mixxx.json').write_text(json.dumps({
+                'version': 1, 'notes': [
+                    dict(midi_note=60, start_s=.5, end_s=.625),
+                    dict(midi_note=64, start_s=1.5, end_s=1.625)]}))
+            self.assertEqual(self.run_source('mixxx', pair),
+                             'OK E1 E1 E1 E1 - C1 C1 C1 C1 - C1 C1 C1 C1 - E1 E1 E1 E1')
+            Path(track + '.mixxx.json').write_text(json.dumps({'version': 1, 'notes': []}))
+            self.assertEqual(self.run_source('mixxx', pair), 'No notes')
+            self.assertEqual(self.run_source('mixxx', pair, 0), 'COUNT 2')
+            early = decks(dict(deck, deck=2, position_us=1_999_999))
+            self.assertEqual(self.run_source('mixxx', early), 'Wait 1 bar')
+
+    def test_completed_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            track = tmp + '/sample'
+            deck = dict(deck=2, loaded=True, playing=True, track_bpm=120, path=track)
+            for grid in ([], [i * 510_000 + 100_000 for i in range(41)]):
+                starts = grid[::4] if grid else list(range(0, 20_000_001, 2_000_000))
+                notes = [dict(midi_note=60+i, start_s=t/1e6, end_s=t/1e6+.08)
+                         for i, t in enumerate(starts)]
+                Path(track + '.mixxx.json').write_text(json.dumps(dict(
+                    version=1, notes=notes, bar_grid=dict(beat_timestamps_us=grid))))
+                def copy_at(position, count):
+                    state = dict(v=1, ok=True, decks=[dict(deck, position_us=position)])
+                    return self.run_source('mixxx', json.dumps(state)+'\n', slots=count)
+                self.assertEqual(copy_at(starts[4]-1, 4), 'Need 4 bars')
+                for count in (2, 4, 8):
+                    rows = copy_at(starts[9]+100_000, count).removeprefix('OK ').split('|')
+                    for row in rows:
+                        self.assertEqual(row.replace(' - ', ' ').split(), [row.split()[0]] * 16)
+                    self.assertEqual([row.split()[0] for row in rows],
+                                     'C#1 D1 D#1 E1 F1 F#1 G1 G#1'.split()[-count:])
