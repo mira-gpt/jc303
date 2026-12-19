@@ -297,11 +297,34 @@ knob positions and audio settings are not part of the file.
 In the Linux standalone import row, click a deck or check Furnace channels
 and click **Copy Furnace**. Ctrl+Z undoes the entire replacement. Imports leave clock,
 transport, loop length and volume unchanged. Empty phrases and errors leave slots alone.
+While stopped, imports apply immediately. During playback the current loop finishes
+before the new phrase starts on step 1. While **Queued for 1** is shown, left-click
+the same source again to apply that phrase immediately at the current play position.
+Right-click a deck or **Copy Furnace**
+to lock that source. The highlighted source refreshes halfway through each
+playing loop for the next wrap. Right-click it again to unlock and cancel a
+pending change, or right-click another source to switch. A left-click is a
+one-off import and does not change the lock.
 
-- **D1–D4** copy the last N completed bars from the selected Mixxx deck's
+- **D1–D4** copy N bars from the selected Mixxx deck's
   `.mixxx.json` analysis into **slots 1–N**, oldest first. N is the loop length
-  at click time (1–8 patterns). The first grid beat starts bar one. Nothing
-  is replaced until N full bars have played.
+  at click time (1–8 patterns). **Next 1** (default) looks ahead to the next
+  numbered MIDI cycle, assuming a synced deck. A blue deck one within one
+  beat of the red MIDI one takes priority, including when red has just
+  passed but blue is still ahead. The import begins on that first beat.
+  Without numbered MIDI it uses the next N-bar boundary from
+  the first grid beat. D1–D4 use the current Mixxx beat grid at click time,
+  including manual corrections. The cached grid is a fallback for older
+  Mixxx builds or tracks without a deck grid.
+  Disable **Next 1** to copy the last N completed bars.
+  Choose **Melody** (default), **Bass** or **High** before clicking a deck.
+  **High** follows sustained peaks between 1 and 4 kHz. It can pick up
+  overtones rather than the original melody. **Glide** joins adjacent identical pitches,
+  even across imported rows: three A steps stay three notes with two slides.
+  **Auto Accent** marks the first step of detected notes roughly 3 dB or more
+  above the median note level in the selection. Both switches default to off.
+  Reload older tracks in Mixxx to add missing parts and levels to its generated
+  cache. External analyses are not overwritten.
 - **Copy Furnace** merges the checked channels of the current editor order
   into **slots 1–N**, starting at row 0. N is LoopLen at click time (1–8).
   Other slots are left untouched. Furnace maps the pattern to N × 16 steps
@@ -309,8 +332,9 @@ transport, loop length and volume unchanged. Empty phrases and errors leave slot
   DblSpeed doubles the rows per step except in Lead, where the clock already
   runs twice as fast. The current pattern repeats as needed. The first pitched
   attack in each step wins; releases and raw frequencies are ignored.
-  Effects are not copied.
-  The lowest numbered checked channel with a note wins each step. The list
+  **Glide** joins consecutive identical pitches after merging channels, even
+  across slot boundaries. Furnace effects are not copied.
+  The lowest pitch among the checked channels wins each step. The list
   refreshes when the standalone window gains keyboard focus. Scroll horizontally
   for more channels. One `melodybank` request reads every selected channel
   from the same Furnace order, even for an eight-pattern loop.
@@ -319,7 +343,8 @@ These buttons use the local DJ sockets in `JC303_PATTERN_DIR` (overrides:
 `MIXXX_LOCAL_SOCKET`, `FURNACE_CONTROL_DIR`) and respect `DJ_CONTROL_GID`.
 The Linux editor reads both sources directly over local sockets on a worker
 thread. No Python or PyGDO installation is required. Use a matching Furnace
-build with `melodybank` support. Mixxx imports leave every other step empty.
+build with `melodybank` support. Mixxx imports use all 16 steps per bar and
+leave steps without a detected note silent.
 
 ### Keyboard controls
 
@@ -376,7 +401,7 @@ The sequencer is briefly muted while generating. The loop length stays the same,
 ### Transport and clock
 
 - **`PLAY/STOP`** starts and stops the sequencer.
-- A fresh instance starts with an **empty pattern** (every step a rest), so a new track is silent until you enter notes.
+- First launch starts with an **empty pattern**. On normal quit the standalone app saves all eight patterns and LoopLen and restores them on launch. Old DJ inbox commands do not overwrite the restored bank.
 - Incoming MIDI notes always play through the engine, in every `Sync Mode` and whether or not the sequencer is running, so you can play keys while the sequence steps. The engine is monophonic: a key takes the voice and the next sequence step takes it back.
 - In a plugin the default `Sync Mode` is `Host`; the standalone app defaults to `Internal`. These are only startup defaults — a saved project restores its own setting.
 - An incoming **MIDI Start** while the sequencer is parked switches `Sync Mode` to `Midi Clock`, so it follows the external clock from then on. The `Start Mode` still decides whether that Start begins playback.

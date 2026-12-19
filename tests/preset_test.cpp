@@ -622,6 +622,39 @@ static void testModWheelDrivesKnobOne (JC303& p)
 }
 
 // A fresh instance starts with an empty pattern: every step is a rest.
+static void testStandalonePatternRestore()
+{
+    using Processor = juce::AudioProcessor;
+    Processor::setTypeOfNextNewPlugin (Processor::wrapperType_Standalone);
+    JC303 source;
+    auto& seq = source.getSequencer();
+    seq.setTrackLength (32);
+    CHECK (seq.loadTextRow (1, "C1!/ D1 0 E1"), "row one");
+    CHECK (seq.loadTextRow (8, "YF2!~"), "row eight");
+    for (auto id : { "seqGenerate", "seqClear", "seqPlayState" })
+    {
+        setParam (source, id, 1.0f);
+        juce::MemoryBlock state;
+        source.getStateInformation (state);
+        JC303 restored;
+        restored.setPlayConfigDetails (0, 2, 44100.0, 512);
+        restored.setStateInformation (state.getData(), (int) state.getSize());
+        restored.prepareToPlay (44100.0, 512);
+        juce::AudioBuffer<float> buffer (2, 512);
+        buffer.clear();
+        juce::MidiBuffer midi;
+        restored.processBlock (buffer, midi);
+        auto& actual = restored.getSequencer();
+        CHECK (! actual.isRunning() && actual.getTrackLength() == 32, "transport after %s", id);
+        CHECK (actual.accentOn (0) && actual.slideOn (0) && actual.accentOn (112), "flags after %s", id);
+        for (int i = 0; i < SEQ303_STEP_MAX; ++i)
+            CHECK (actual.stepOn (i) == seq.stepOn (i) && actual.getStepData (i) == seq.getStepData (i),
+                   "step %d after %s", i, id);
+        setParam (source, id, 0.0f);
+    }
+    Processor::setTypeOfNextNewPlugin (Processor::wrapperType_Undefined);
+}
+
 static void testInitialPatternIsEmpty()
 {
     JC303 p;
@@ -801,6 +834,7 @@ int main (int argc, char** argv)
     testModKnobs();
     testQuickClockSwitch();
     testInitialPatternIsEmpty();
+    testStandalonePatternRestore();
     testMasterVolumeMutesAfterDrive();
 
     if (failures == 0)

@@ -280,11 +280,14 @@ public:
 
     void stop (int sampleOffset = 0)
     {
+        _heldPattern = -1;
+        _playingOverride = -1;
         _midiJoinPending.store (false, std::memory_order_relaxed);
         _chain.count = 0;
         _chainViewIndex = -1;
         if (! _running) return;
         _running = false;
+        applyPendingImport();
         _pitchPlayhead = -1;
         clearStackInternal (true, sampleOffset);
     }
@@ -314,8 +317,18 @@ public:
      *  but a note ringing across the wrap is released so it cannot hang if the
      *  host never resumes. */
     void releaseHeldNotes() { clearStackInternal (true); }
+    void resetPreview()
+    {
+        releaseHeldNotes();
+        _playingOverride = -1;
+    }
 
     bool isRunning() const { return _running.load(); }
+
+    void holdPattern (int slot)
+    {
+        _heldPattern = isRunning() && slot >= 0 && slot < PatternText303::rowCount ? slot : -1;
+    }
     bool isMidiJoinPending() const { return _midiJoinPending.load (std::memory_order_relaxed); }
     void joinOnMidiBar() { _midiJoinPending.store (true, std::memory_order_relaxed); }
 
@@ -352,9 +365,17 @@ public:
                        double ppqAtBufferStart,
                        double bpm,
                        bool   hostLoopWrap = false,
-                       bool   hostPpqValid = true)
+                       bool   hostPpqValid = true,
+                       AcidSequencer303* preview = nullptr, int previewSlot = -1)
     {
         _blockLength = numSamples;
+        _preview = previewSlot >= 0 && previewSlot < PatternText303::rowCount ? preview : nullptr;
+        if (_preview)
+        {
+            _preview->_blockStart = _blockStart;
+            _preview->_blockLength = numSamples;
+            _preview->_heldPattern = previewSlot;
+        }
 
         // Apply any tempo queued from the UI thread before clocking.
         // _samplesPerTick is only ever written on the audio thread from here.
@@ -474,6 +495,8 @@ public:
         }
 
         flushQueue (numSamples);
+        if (_preview) _preview->flushQueue (numSamples);
+        _preview = nullptr;
 
         // Whether the clock currently driving us is live: Internal is live while it
         // runs, Host follows the transport, MidiClock needs recent clock messages.
@@ -512,7 +535,24 @@ public:
         return loadTextRows (row, text, 1);
     }
 
-    bool loadTextRows (int row, std::string_view text, int count)
+    bool importPending() const { return _pendingImportCount.load() != 0; }
+    bool applyImportNow()
+    {
+        juce::SpinLock::ScopedLockType lock (_dataLock);
+        const int count = _pendingImportCount.exchange (0);
+        if (! count) return false;
+        cancelTextChain();
+        copyPendingSteps (count);
+        return true;
+    }
+    unsigned importWindow() const { return _importWindow.load(); }
+    void cancelImport()
+    {
+        juce::SpinLock::ScopedLockType lock (_dataLock);
+        _pendingImportCount = 0;
+    }
+
+    bool loadTextRows (int row, std::string_view text, int count, bool quantize = false)
     {
         if (count < 1 || count > PatternText303::rowCount ||
             row < 1 || row > PatternText303::rowCount - count + 1)
@@ -530,8 +570,21 @@ public:
             if (end != std::string_view::npos)
                 text.remove_prefix (end + 1);
         }
-        cancelTextChain();
         juce::SpinLock::ScopedLockType lock (_dataLock);
+        if (quantize)
+        {
+            constexpr int width = PatternText303::stepsPerRow;
+            if (row != 1 || count != (_data.stepLength + width - 1) / width) return false;
+            if (_running)
+            {
+                for (int i = 0; i < count; ++i)
+                    decodeTextSteps (patterns[size_t (i)], _pendingImport.data() + i * PatternText303::stepsPerRow);
+                _pendingImportCount = count * PatternText303::stepsPerRow;
+                if (_running) return true;
+            }
+        }
+        _pendingImportCount = 0;
+        cancelTextChain();
         pushSnapshot (_undo, _undoCount);
         _redoCount = 0;
         for (int i = 0; i < count; ++i)
@@ -733,6 +786,33 @@ public:
         return true;
     }
 
+    // Live edit: reject the whole gesture if any sounding note would clip.
+    bool transposePatternSlot (int slot, int semitones, bool allPatterns)
+    {
+        if (slot < 0 || slot >= PatternText303::rowCount || semitones == 0) return false;
+        constexpr int width = PatternText303::stepsPerRow;
+        const int first = allPatterns ? 0 : slot * width;
+        const int end = allPatterns ? SEQ303_STEP_MAX : first + width;
+        juce::SpinLock::ScopedLockType lock (_dataLock);
+        bool hasNotes = false;
+        for (int i = first; i < end; ++i)
+        {
+            const auto& s = _data.step[i];
+            if (s.rest) continue;
+            if (semitones < -s.note || semitones > 127 - s.note) return false;
+            hasNotes = true;
+        }
+        if (! hasNotes) return false;
+        pushSnapshot (_undo, _undoCount);
+        _redoCount = 0;
+        for (int i = first; i < end; ++i)
+        {
+            auto& s = _data.step[i];
+            if (! s.rest) s.note = static_cast<uint8_t> (s.note + semitones);
+        }
+        return true;
+    }
+
     /** getCurrentStep — last-played step index.
      *  Written on the audio thread; UI reads are an acceptable approximation. */
     uint8_t getCurrentStep() const { return _stepLocation.load(); }
@@ -741,7 +821,9 @@ public:
     void    setTrackLength (uint8_t length)
     {
         juce::SpinLock::ScopedLockType lk (_dataLock);
-        _data.stepLength = juce::jlimit<uint8_t> (1, SEQ303_STEP_MAX, length);
+        const auto next = juce::jlimit<uint8_t> (1, SEQ303_STEP_MAX, length);
+        if (_data.stepLength != next) _pendingImportCount = 0;
+        _data.stepLength = next;
     }
     uint8_t getTrackLength() const { juce::SpinLock::ScopedLockType lk (_dataLock); return _data.stepLength; }
 
@@ -1044,6 +1126,7 @@ public:
     void loadTrackData (const TrackData303& src)
     {
         juce::SpinLock::ScopedLockType lk (_dataLock);
+        _pendingImportCount = 0;
         std::memcpy (&_data, &src, sizeof (TrackData303));
     }
 
@@ -1053,6 +1136,7 @@ public:
     {
         cancelTextChain();
         juce::SpinLock::ScopedLockType lock (_dataLock);
+        _pendingImportCount = 0;
         pushSnapshot (_undo, _undoCount);
         _redoCount = 0;
         std::copy_n (bank.step, SEQ303_STEP_MAX, _data.step);
@@ -1300,9 +1384,7 @@ private:
     void handleNumberedMidi (const uint8_t* bytes, int size, int offset)
     {
         // Mixxx sends M1, beat, cycle immediately before the first F8 of a beat.
-        const bool marker = size == 7 && bytes[0] == 0xf0 && bytes[1] == 0x7d
-                && bytes[2] == 0x4d && bytes[3] == 0x31 && bytes[6] == 0xf7
-                && bytes[4] >= 1 && bytes[4] <= bytes[5] && bytes[5] <= 127;
+        const bool marker = MidiBeatClock303::isBeatMarker (bytes, size);
         if (! marker && (size != 1 || (bytes[0] != 0xf8 && bytes[0] != 0xfa && bytes[0] != 0xfc)))
             return;
 
@@ -1462,6 +1544,7 @@ private:
         // keeps its full length (12 ticks = 50%) and a release on this tick
         // is sent before the new NoteOn.
         onTick (sampleOffset);
+        if (_preview) _preview->onTick (sampleOffset);
 
         // Step boundary: every _ticksPerStep (= 24) ticks; swung steps fire late,
         // the whole ticks on the clock and the fraction as a sample offset.
@@ -1476,18 +1559,52 @@ private:
         }
         const double delay = swingDelay (step);
         if (static_cast<int>(tick % static_cast<uint32_t>(_ticksPerStep)) == static_cast<int>(std::floor (delay)))
-            onStep (step, sampleOffset, delay - std::floor (delay));
+        {
+            const double frac = delay - std::floor (delay);
+            onStep (step, sampleOffset, frac);
+            if (_preview)
+            {
+                // Same clock edge, separate gates, slides, queue and playhead.
+                constexpr int width = PatternText303::stepsPerRow;
+                const int base = _preview->_heldPattern.load() * width;
+                std::copy_n (_data.step + base, width, _preview->_data.step + base);
+                _preview->_data.tune = _data.tune;
+                _preview->_reversePlay.store (_reversePlay.load());
+                _preview->_tickSamples = _tickSamples;
+                _preview->_swingLatched = _swingLatched;
+                _preview->onStep (step, sampleOffset, frac);
+            }
+        }
     }
 
     // ── onStep — fires once per 16th-note step (every 24 ticks) ──────────────
     void onStep (uint32_t stepTick, double sampleOffset, double onsetFrac)
     {
-        const uint8_t stepLen = _chain.count > 0 ? PatternText303::stepsPerRow : _data.stepLength;
-        const auto* steps = chainSteps (stepTick);
+        const auto loopPosition = stepTick % std::max<int> (1, _data.stepLength);
+        if (loopPosition == 0) applyPendingImport();
+        if (loopPosition == _data.stepLength / 2) ++_importWindow;
+        // Anchor the held row at its first step without moving the transport.
+        const int held = _heldPattern.load();
+        if (held != _playingOverride)
+        {
+            for (auto& gate : _stack)
+                if (gate.length > 0)
+                {
+                    send (Acid303EventType::NoteOff, gate.note, 0, sampleOffset);
+                    gate.length = -1;
+                }
+            _hammerIn = false;
+            _mirrorLeft = 0;
+            _playingOverride = held;
+            _holdStart = stepTick;
+        }
+        const int base = held < 0 ? 0 : held * PatternText303::stepsPerRow;
+        const uint8_t stepLen = held >= 0 || _chain.count > 0 ? PatternText303::stepsPerRow : _data.stepLength;
+        const auto* steps = held >= 0 ? _data.step + base : chainSteps (stepTick);
 
         // Reverse playback runs last step to first
         const bool    rev     = _reversePlay.load (std::memory_order_relaxed);
-        const uint8_t fwdPos  = static_cast<uint8_t>(stepTick % stepLen);
+        const uint8_t fwdPos  = static_cast<uint8_t>((held >= 0 ? stepTick - _holdStart : stepTick) % stepLen);
         const uint8_t stepPos = rev ? static_cast<uint8_t>(stepLen - 1 - fwdPos) : fwdPos;
         const auto    isTied  = [steps] (uint8_t p) { return steps[p].rest && steps[p].tie; };
 
@@ -1512,7 +1629,7 @@ private:
                 _mirrorLeft = 0;
             }
         }
-        _stepLocation.store (shownPos, std::memory_order_relaxed);
+        _stepLocation.store (base + shownPos, std::memory_order_relaxed);
 
         if (_mute) return;
 
@@ -1627,15 +1744,14 @@ private:
             _mirrorJ    = 1;
             _mirrorLeft = tiedRests;   // the K steps that follow the trigger step
             _mirrorRev  = rev;
-            _stepLocation.store (rev ? srcPos
-                                     : static_cast<uint8_t>((srcPos + tiedRests) % stepLen),
+            _stepLocation.store (base + (rev ? srcPos : (srcPos + tiedRests) % stepLen),
                                  std::memory_order_relaxed);
         }
 
         // ── Note resolution ───────────────────────────────────────────────────
-        const int pitchStep = _chain.count == 0 && _data.pitchLength != 0
+        const int pitchStep = held < 0 && _chain.count == 0 && _data.pitchLength != 0
                                 ? resolvePitchStep (stepTick - fwdPos + srcPos, stepLen) : srcPos;
-        _pitchPlayhead.store (pitchStep, std::memory_order_relaxed);
+        _pitchPlayhead.store (base + pitchStep, std::memory_order_relaxed);
         uint8_t note = steps[pitchStep].note;
         if (_data.tune > 0)
             note = _harmonizer.harmonize (note) + static_cast<uint8_t>(_data.tune - 1);
@@ -1850,6 +1966,29 @@ private:
     }
 
     using Steps = std::array<StepData303, SEQ303_STEP_MAX>;
+    Steps _pendingImport {};
+    std::atomic<int> _pendingImportCount { 0 };
+    std::atomic<unsigned> _importWindow { 0 };
+
+    void applyPendingImport()
+    {
+        if (! importPending()) return;
+        const juce::SpinLock::ScopedTryLockType lock (_dataLock);
+        if (! lock.isLocked()) return;
+        const int count = _pendingImportCount.exchange (0);
+        if (! count) return;
+        _chain.count = 0;
+        _chainViewIndex = -1;
+        copyPendingSteps (count);
+    }
+
+    void copyPendingSteps (int count)
+    {
+        if (std::memcmp (_data.step, _pendingImport.data(), size_t (count) * sizeof (StepData303)) == 0) return;
+        pushSnapshot (_undo, _undoCount);
+        _redoCount = 0;
+        std::copy_n (_pendingImport.begin(), count, _data.step);
+    }
 
     struct Chain
     {
@@ -1869,6 +2008,7 @@ private:
             if (! step.rest)
                 step.note = static_cast<uint8_t> (input.note);
             step.accent = input.accent;
+            step.slide = input.slide;
             step.voice = input.voice;
         }
     }
@@ -2077,6 +2217,10 @@ private:
 
     // Transport
     std::atomic<bool>      _running { false };
+    std::atomic<int>       _heldPattern { -1 };
+    AcidSequencer303*      _preview = nullptr; // audio thread, current block only
+    int                    _playingOverride = -1;
+    uint32_t               _holdStart = 0;
     std::atomic<bool>      _clockAlive { false };   // the clock currently driving us is live
 
     // Clock parameters (set in prepare(), updated in setTempo())

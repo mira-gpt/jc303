@@ -22,6 +22,7 @@ namespace PatternText303
         int note { rest };
         Voice voice {};
         bool accent { false };
+        bool slide { false };
     };
 
     inline constexpr int stepsPerRow = 16;
@@ -78,9 +79,15 @@ namespace PatternText303
             auto& out = steps[step++];
             out.note = midi;
             out.voice.waveform = waveform;
-            while (pos < text.size() && (text[pos] == '~' || text[pos] == '!'))
+            while (pos < text.size() && (text[pos] == '~' || text[pos] == '!' || text[pos] == '/'))
             {
-                if (text[pos++] == '~')
+                const auto flag = text[pos++];
+                if (flag == '/')
+                {
+                    if (out.slide) return std::nullopt;
+                    out.slide = true;
+                }
+                else if (flag == '~')
                 {
                     if (out.voice.drive == Drive::On)
                         return std::nullopt;

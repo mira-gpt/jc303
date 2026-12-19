@@ -12,6 +12,12 @@ class MidiBeatClock303
 {
 public:
     static constexpr int pulsesPerBeat = 24;
+    static bool isBeatMarker (const std::uint8_t* bytes, int size) noexcept
+    {
+        return size == 7 && bytes[0] == 0xf0 && bytes[1] == 0x7d
+                && bytes[2] == 0x4d && bytes[3] == 0x31 && bytes[6] == 0xf7
+                && bytes[4] >= 1 && bytes[4] <= bytes[5] && bytes[5] <= 127;
+    }
     static constexpr int ticksPerPulse = 4;
     static constexpr int ticksPerBeat = pulsesPerBeat * ticksPerPulse;
 

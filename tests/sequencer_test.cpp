@@ -77,9 +77,60 @@ struct Rig
     }
 };
 
+static void testQuantizedImport()
+{
+    Rig r;
+    r.seq.setTrackLength (32);
+    CHECK (r.seq.loadTextRows (1, "C1|D1", 2, true));
+    CHECK (! r.seq.importPending());
+    r.step (31, 48);
+    r.seq.start();
+    r.run (kStep, kTick);
+    CHECK (r.seq.loadTextRows (1, "E1!|F1", 2, true));
+    CHECK (r.seq.importPending());
+    r.run (31 * kStep, kTick);
+    CHECK (r.seq.importWindow() == 1);
+    CHECK (r.seq.importPending());
+    r.run (kStep, kTick);
+    const auto played = r.ons();
+    CHECK (played.size() == 4 && played[0].note == 36 && played[1].note == 38 &&
+           played[2].note == 48 && played[3].note == 40 &&
+           played[3].at - played[0].at == 32 * kStep && played[3].at - played[2].at == kStep);
+    CHECK (! r.seq.importPending() && r.seq.accentOn (0));
+    const auto undo = r.seq.undoCount();
+    CHECK (r.seq.loadTextRows (1, "G1|A1", 2, true));
+    r.seq.cancelImport();
+    r.run (32 * kStep, kTick);
+    CHECK (r.seq.importWindow() == 2 && r.seq.undoCount() == undo);
+    CHECK (r.ons().back().note == 40);
+    CHECK (r.seq.loadTextRows (1, "E1!|F1", 2, true));
+    r.run (32 * kStep, kTick);
+    CHECK (r.seq.undoCount() == undo);
+    CHECK (r.seq.loadTextRows (1, "G1|A1", 2, true));
+    r.seq.stop();
+    CHECK (! r.seq.importPending() && ! r.seq.accentOn (0));
+    CHECK (r.seq.undo() && r.seq.accentOn (0));
+    r.seq.start();
+    r.run (kStep, kTick);
+    CHECK (r.seq.loadTextRows (1, "G1 A1|B1", 2, true));
+    CHECK (r.seq.applyImportNow());
+    CHECK (! r.seq.importPending() && ! r.seq.applyImportNow());
+    CHECK (r.seq.isRunning() && ! r.seq.accentOn (0));
+    r.run (kStep, kTick);
+    CHECK (r.ons().back().note == 45);
+    CHECK (r.seq.undo() && r.seq.accentOn (0));
+    r.run (32 * kStep, kTick);
+    CHECK (r.seq.accentOn (0));
+}
+
 static void testTextPattern()
 {
     Rig r;
+    CHECK (r.seq.loadTextRows (1, "A1!/ A1/ A1 0", 1));
+    CHECK (r.seq.stepOn (0) && r.seq.stepOn (1) && r.seq.stepOn (2) && ! r.seq.stepOn (3));
+    CHECK (r.seq.slideOn (0) && r.seq.slideOn (1) && ! r.seq.slideOn (2));
+    CHECK (r.seq.accentOn (0) && ! r.seq.accentOn (1));
+    CHECK (! r.seq.loadTextRows (1, "A1//", 1));
     r.step (0, 40, true, true);
     r.seq.setTrackLength (4);
     CHECK (r.seq.loadTextPattern ("C#4000-0000-0000-0000"));
@@ -859,6 +910,104 @@ static void testTransposeRewritesNotes()
     CHECK ((playedNotes (r) == std::vector<int> { 35, 38 }));
 }
 
+static void testNumberedPreview()
+{
+    Rig r, phones;
+    r.seq.setTrackLength (16);
+    r.seq.setNumberedSync (true);
+    for (int i = 0; i < 16; ++i)
+    {
+        r.step (i, 40 + i);
+        r.step (16 + i, 80 + i);
+    }
+    for (int pulse = 0; pulse < 96; ++pulse)
+    {
+        juce::MidiBuffer midi;
+        if (pulse % 24 == 0)
+        {
+            const uint8_t marker[] {0xf0, 0x7d, 0x4d, 0x31, static_cast<uint8_t> (pulse / 24 + 1), 16, 0xf7};
+            midi.addEvent (marker, sizeof (marker), 0);
+        }
+        midi.addEvent (juce::MidiMessage::midiClock(), 0);
+        phones.pos = r.pos;
+        r.seq.processBlock (midi, 1000, false, 0.0, 120.0, false, true, &phones.seq, 1);
+        r.pos += 1000;
+    }
+    const auto mainNotes = r.ons(), cueNotes = phones.ons();
+    CHECK (mainNotes.size() >= 12 && mainNotes.size() == cueNotes.size());
+    for (size_t i = 0; i < mainNotes.size(); ++i)
+    {
+        CHECK (mainNotes[i].at == cueNotes[i].at);
+        CHECK (cueNotes[i].note == 80 + static_cast<int> (i % 16));
+    }
+}
+
+static void testPatternHold()
+{
+    Rig r, phones;
+    r.seq.setTrackLength (32);
+    for (int i = 0; i < 32; ++i) r.step (i, 40 + i);
+    for (int i = 0; i < 16; ++i) r.step (112 + i, 80 + i);
+    r.seq.setSlide (112, true);
+    r.seq.start();
+    r.run (15 * kStep, kStep);
+    r.seq.holdPattern (7);
+    r.run (2 * kStep, kStep);
+    CHECK (r.seq.getCurrentStep() == 113);
+    CHECK (r.ons()[15].note == 80 && r.ons()[16].note == 81);
+    CHECK (r.offAfter (80, 0) > r.ons()[16].at);
+    r.seq.holdPattern (-1);
+    r.run (kStep, kStep);
+    CHECK (r.ons().back().note == 57 && r.seq.getCurrentStep() == 17);
+    juce::MidiBuffer empty;
+    for (int i = 18; i < 21; ++i)
+    {
+        phones.pos = r.pos;
+        r.seq.processBlock (empty, kStep, false, 0.0, 120.0, false, true, &phones.seq, 7);
+        r.pos += kStep;
+        CHECK (r.seq.getCurrentStep() == i && phones.seq.getCurrentStep() == 112 + i - 18);
+        CHECK (r.ons().back().at == phones.ons().back().at);
+        CHECK (r.ons().back().note == 40 + i);
+    }
+    r.run (kStep, kStep);
+    CHECK ((playedNotes (phones) == std::vector<int> { 80, 81, 82 }));
+    CHECK (phones.offAfter (80, 0) > phones.ons()[1].at);
+    phones.seq.resetPreview();
+    r.seq.processBlock (empty, kStep, false, 0.0, 120.0, false, true, &phones.seq, 7);
+    CHECK (phones.ons().back().note == 80);
+    CHECK (r.ons().size() == 23 && r.ons().back().note == 62);
+    CHECK (r.seq.getTrackLength() == 32);
+    r.seq.holdPattern (7);
+    r.seq.stop();
+    r.seq.start();
+    r.run (kStep, kStep);
+    CHECK (r.ons().back().note == 40);
+}
+
+static void testLiveTranspose()
+{
+    Rig r;
+    r.step (0, 40);
+    r.step (1, 43, true, true);
+    r.seq.setStepData (2, 127);
+    r.step (16, 120);
+    r.seq.setTrackLength (4);
+    r.seq.start();
+    r.run (kStep / 2);
+    CHECK (r.seq.transposePatternSlot (0, 1, false));
+    r.run (kStep);
+    CHECK ((playedNotes (r) == std::vector<int> { 40, 44 }));
+    CHECK (r.seq.accentOn (1) && r.seq.slideOn (1));
+    CHECK (! r.seq.stepOn (2) && r.seq.getRawNote (2) == 127);
+    CHECK (r.seq.getRawNote (16) == 120);
+    CHECK (! r.seq.transposePatternSlot (0, 12, true));
+    CHECK (r.seq.getRawNote (0) == 41);
+    CHECK (r.seq.transposePatternSlot (1, -12, true));
+    CHECK (r.seq.getRawNote (0) == 29 && r.seq.getRawNote (16) == 108);
+    CHECK (r.seq.undo() && r.seq.getRawNote (16) == 120);
+    CHECK (r.seq.undo() && r.seq.getRawNote (0) == 40);
+}
+
 static void testTransposeKeepsPatternInRange()
 {
     Rig r;
@@ -1523,6 +1672,36 @@ static void testFlaggedTiedSectionMirrorsIndicatorInReverse()
 static void testMidiInputStatus()
 {
     MidiInputStatus303 status;
+    std::uint8_t marker[] = {0xf0, 0x7d, 0x4d, 0x31, 1, 16, 0xf7};
+    for (int cycle : {16, 32})
+    {
+        marker[5] = static_cast<std::uint8_t> (cycle);
+        for (int beat = 1; beat <= cycle + 1; ++beat)
+        {
+            marker[4] = static_cast<std::uint8_t> (beat > cycle ? 1 : beat);
+            status.receiveMarker (marker, 7);
+            for (int tick = 0; tick < 24; ++tick)
+            {
+                const int ms = (beat * 24 + tick) * 20;
+                status.receive (MidiInputStatus303::clockByte, ms);
+                CHECK (status.lights(ms).beat == marker[4] && status.lights(ms).cycle == cycle);
+                CHECK (std::abs (status.beatsUntilOne (ms) - (cycle + 1 - marker[4] - tick / 24.0)) < 1e-8);
+            }
+        }
+        const int next = (cycle + 2) * 24 * 20;
+        marker[4] = 0;
+        status.receiveMarker (marker, 7);
+        status.receive (MidiInputStatus303::clockByte, next);
+        CHECK (status.lights(next).beat == 0);
+        marker[4] = 2;
+        status.receiveMarker (marker, 7);
+        status.receive (MidiInputStatus303::clockByte, next + 20);
+        CHECK (status.lights(next + 1020).beat == 0);
+        CHECK (status.beatsUntilOne (next + 1020) == 0);
+        status.receive (MidiInputStatus303::stopByte, next + 40);
+        CHECK (status.lights(next + 40).beat == 0);
+        status.reset();
+    }
     for (int tick = 0; tick <= 24; ++tick)
         status.clockSample (tick * 1000 + (tick % 2) * 25, 48000);
     CHECK (status.tempo() == 120.f);
@@ -1601,6 +1780,7 @@ int main()
 {
     testPatternBank();
     testMidiInputStatus();
+    testQuantizedImport();
     testTextPattern();
     testCopyStepField();
     testClearPatternSlot();
@@ -1639,6 +1819,9 @@ int main()
     testShiftRotatesPattern();
     testShortestTurn();
     testTransposeRewritesNotes();
+    testLiveTranspose();
+    testPatternHold();
+    testNumberedPreview();
     testTransposeKeepsPatternInRange();
     testSwingDelaysOffbeats();
     testSwingIsContinuous();

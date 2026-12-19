@@ -194,17 +194,23 @@ public:
 
     struct HeadphoneFeed
     {
-        explicit HeadphoneFeed (int capacity, double rate)
-            : samples (1, capacity), fifo (capacity), sampleRate (rate) {}
+        explicit HeadphoneFeed (int capacity, double rate);
+        void renderUntil (int end);
+        AcidSequencer303 cue;
+        Open303 synth;
+        juce::AudioBuffer<float> preview;
+        int cursor = 0, slot = -1;
         juce::AudioBuffer<float> samples;
         juce::AbstractFifo fifo;
         const double sampleRate;
     };
-    void routeHeadphones (HeadphoneFeed* feed)
+    void routeHeadphones (HeadphoneFeed* feed, bool exclusive = true)
     {
         const juce::ScopedLock lock (getCallbackLock());
         headphoneFeed = feed;
+        phonesExclusive = exclusive;
     }
+    void previewPattern (int slot) { cueSlot.store (slot); }
 
     void setDevilMod(bool mode);
 
@@ -285,6 +291,7 @@ public:
     AcidSequencer303& getSequencer() { return _sequencer; }
     static std::int64_t midiStatusTimeMs() noexcept;
     MidiInputStatus303::Lights getMidiInputLights() const noexcept { return midiInputStatus.lights (midiStatusTimeMs()); }
+    double beatsUntilOne() const noexcept { return midiInputStatus.beatsUntilOne (midiStatusTimeMs()); }
     float midiBpm() const noexcept { return midiInputStatus.tempo(); }
     float hostTempo() const noexcept { return hostDisplayBpm.load (std::memory_order_relaxed); }
 
@@ -367,7 +374,6 @@ private:
     std::array<juce::File, PatternText303::rowCount> rowInboxes;
     std::array<juce::String, PatternText303::rowCount> lastRowRequests;
     juce::String lastPatternRequest, lastPlayRequest, lastVolumeRequest;
-    juce::String startupPatternRequest;
 
     // presets and overdrive models user data management
     void setupDataDirectories();
@@ -437,6 +443,8 @@ private:
     std::atomic<float>* volume = nullptr;
     juce::SmoothedValue<float> masterGain { 1.0f };
     HeadphoneFeed* headphoneFeed = nullptr;
+    bool phonesExclusive = true;
+    std::atomic<int> cueSlot { -1 };
     std::atomic<float>* reverseGate = nullptr;
     // MODs
     std::atomic<float>* switchModState = nullptr;

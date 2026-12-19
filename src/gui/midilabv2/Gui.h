@@ -129,19 +129,47 @@ private:
     SequencerStepSelector* seqAccentButtons[SEQ303_STEP_MAX];
     SequencerStepSelector* seqSlideButtons[SEQ303_STEP_MAX];
     SequencerStepSelector* stepSelectors[SEQ303_STEP_MAX];
-    std::array<juce::TextButton, PatternText303::rowCount> patternSlots;
+    struct PatternButton final : juce::TextButton
+    {
+        std::function<void (bool)> onHold;
+        bool held = false;
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            if (! e.mods.isRightButtonDown()) return juce::TextButton::mouseDown (e);
+            held = true;
+            onHold (true);
+        }
+        void mouseUp (const juce::MouseEvent& e) override
+        {
+            if (! held) return juce::TextButton::mouseUp (e);
+            held = false;
+            onHold (false);
+        }
+    };
+    std::array<PatternButton, PatternText303::rowCount> patternSlots;
     juce::ToggleButton followSlot { "Follow" };
+    struct ModifierButton final : juce::TextButton
+    {
+        using juce::TextButton::TextButton;
+        std::function<void (juce::ModifierKeys)> onPress;
+        void clicked (const juce::ModifierKeys& mods) override { if (onPress) onPress (mods); }
+    };
+    ModifierButton transposeUp { "^" }, transposeDown { "v" };
     juce::TextButton numberedSync { "Sync" };
     juce::TextButton quickClock { "Clock: Internal" };
     struct Phones;
     std::shared_ptr<Phones> phones;
     juce::TextButton phonesButton { "Phones" }, phonesMenu { "v" };
     void choosePhones();
-    void togglePhones();
+    juce::ToggleButton previewPhones { "Pattern preview on headphones" };
+    void togglePhones (bool previewChange = false);
     void closePhones();
     void updatePhones();
-    std::array<juce::TextButton, 4> fromMixxx;
-    juce::TextButton fromFurnace { "Copy Furnace" };
+    std::array<ModifierButton, 4> fromMixxx;
+    juce::ComboBox mixxxPart;
+    juce::ToggleButton importNext { "Next 1" };
+    juce::ToggleButton importGlide { "Glide" }, importAccent { "Auto Accent" };
+    ModifierButton fromFurnace { "Copy Furnace" };
     juce::ToggleButton allChannels { "All" };
     juce::Label melodyStatus;
     juce::Component channelStrip;
@@ -149,6 +177,12 @@ private:
     juce::OwnedArray<juce::ToggleButton> channels;
     int importHeight = 0;
     bool wasActive = false;
+    int lockedSource = -1;
+    int importSource = -1;
+    unsigned melodyGeneration = 0, lastWindow = 0;
+    bool readingMelody = false, waitingForOne = false;
+    void chooseImport (int source, bool right);
+    void fetchImport (int source);
     void setChannelCount (int count);
     void requestMelody (bool mixxx, juce::String source);
     void finishMelody (int slots, const juce::String& result);

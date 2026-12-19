@@ -12,7 +12,7 @@ import unittest
 class CopyMelodyTest(unittest.TestCase):
     @unittest.skipUnless(os.getenv('JC303_NATIVE_TEST'), 'set JC303_NATIVE_TEST to melody_import_test')
     def test_native_sockets(self):
-        def native(source, reply, number=2, slots=1):
+        def native(source, reply, number=2, slots=1, mode=None):
             kind = socket.SOCK_SEQPACKET if source == 'furnace' else socket.SOCK_STREAM
             with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, kind) as server:
                 path = Path(tmp) / (source + '.sock')
@@ -23,7 +23,7 @@ class CopyMelodyTest(unittest.TestCase):
                 env = dict(os.environ, JC303_PATTERN_DIR=tmp, DJ_CONTROL_GID='')
                 for key in ('MIXXX_LOCAL_SOCKET', 'FURNACE_CONTROL_DIR'):
                     env.pop(key, None)
-                cmd = [os.environ['JC303_NATIVE_TEST'], source, str(number), str(slots)]
+                cmd = [os.environ['JC303_NATIVE_TEST'], mode or source, str(number), str(slots)]
                 with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, text=True) as proc:
                     client, _ = server.accept()
                     with client:
@@ -38,6 +38,13 @@ class CopyMelodyTest(unittest.TestCase):
             cmd, result = native('furnace', 'ok ' + ' '.join(map(str, notes)), '1,4', slots)
             self.assertEqual(cmd, f'melodybank {slots} 1001'.encode())
             self.assertEqual(result, 'OK ' + '|'.join([' - '.join(['C1 0 E1 0'] * 4)] * slots))
+        notes = [-1] * 14 + [108, 108, 108, -1, 108, 112] + [-1] * 12
+        reply = 'ok ' + ' '.join(map(str, notes))
+        plain = native('furnace', reply, '1,4', 2)[1]
+        self.assertIn('C1 C1|C1 0 C1 E1', plain)
+        self.assertNotIn('/', plain)
+        gliding = native('furnace', reply, '1,4', 2, 'furnace-glide')[1]
+        self.assertEqual(gliding, plain.replace('C1 C1|C1', 'C1/ C1/|C1'))
         with tempfile.TemporaryDirectory() as tmp:
             track = tmp + '/sample'
             deck = dict(deck=2, loaded=True, playing=True, track_bpm=120, path=track, position_us=19100000)
@@ -48,8 +55,22 @@ class CopyMelodyTest(unittest.TestCase):
                     version=1, notes=notes, bar_grid=dict(beat_timestamps_us=grid))))
                 for slots in (1, 4, 8):
                     cmd, result = native('mixxx', reply, slots=slots)
-                    self.assertEqual(cmd, b'watch_visuals\n')
+                    self.assertEqual(cmd, b'melody 2\n')
                     self.assertEqual(result, self.run_source('mixxx', reply, slots=slots))
+
+            deck['position_us'] = 20100000
+            stale = dict(beat_timestamps_us=[i * 560000 for i in range(60)])
+            Path(track + '.mixxx.json').write_text(json.dumps(dict(
+                version=1, bar_grid=stale, notes=[
+                    dict(start_s=20.16, end_s=20.27, midi_note=60),
+                    dict(start_s=22, end_s=22.125, midi_note=64)])))
+            def snapshot():
+                return json.dumps(dict(ok=True, decks=[deck])) + '\n'
+            self.assertTrue(native('mixxx', snapshot(), mode='next')[1].startswith('OK C1 '))
+            deck['bar_grid'] = dict(beat_timestamps_us=[i * 500000 for i in range(4000)])
+            self.assertTrue(native('mixxx', snapshot(), mode='next')[1].startswith('OK E1 '))
+            deck['bar_grid']['beat_timestamps_us'][2] = 0
+            self.assertEqual(native('mixxx', snapshot(), mode='next')[1], 'Bad analysis')
 
     def run_source(self, source, reply, number=2, slots=None):
         if slots is None:
@@ -120,9 +141,9 @@ class CopyMelodyTest(unittest.TestCase):
         def part(channel, order, notes):
             return f'ok channel={channel} order={order} row=0 notes=' + ' '.join(
                 notes.get(i, '-') for i in range(64))
-        a = part(1, 0, {0: '108'})
-        b = part(4, 0, {0: '110', 63: '112'})
-        combined = part(2, 0, {0: '108', 63: '112'})
+        a = part(1, 0, {0: '108', 1: '115', 2: '107'})
+        b = part(4, 0, {0: '110', 1: '106', 63: '112'})
+        combined = part(2, 0, {0: '108', 1: '106', 2: '107', 63: '112'})
         self.assertEqual(self.run_source('furnace', [a, b], '4,1'),
                          self.run_source('furnace', combined))
         self.assertEqual(self.run_source('furnace', [a, part(4, 1, {})], '1,4'), 'Order changed')
@@ -138,19 +159,19 @@ class CopyMelodyTest(unittest.TestCase):
                 return json.dumps(dict(v=1, ok=True, decks=items)) + '\n'
             pair = decks(dict(deck, path=track + '-other'), dict(deck, deck=2))
             self.assertEqual(self.run_source('mixxx', pair),
-                             'OK ' + ' - '.join(['C1 0 C1 0'] * 4))
+                             'OK 0 0 0 0 - C1 0 0 0 - 0 0 0 0 - 0 0 0 0')
             Path(track + '.mixxx.json').write_text(json.dumps({
                 'version': 1, 'notes': [
                     dict(midi_note=60, start_s=.5, end_s=.625),
                     dict(midi_note=64, start_s=1.5, end_s=1.625)]}))
             self.assertEqual(self.run_source('mixxx', pair),
-                             'OK E1 0 E1 0 - C1 0 C1 0 - C1 0 C1 0 - E1 0 E1 0')
+                             'OK 0 0 0 0 - C1 0 0 0 - 0 0 0 0 - E1 0 0 0')
             Path(track + '.mixxx.json').write_text(json.dumps({
                 'version': 1, 'notes': [
                     dict(midi_note=60, start_s=0, end_s=.125),
                     dict(midi_note=64, start_s=.125, end_s=.25)]}))
             self.assertEqual(self.run_source('mixxx', pair),
-                             'OK C1 0 E1 0 - E1 0 E1 0 - E1 0 E1 0 - E1 0 E1 0')
+                             'OK C1 E1 0 0 - 0 0 0 0 - 0 0 0 0 - 0 0 0 0')
             Path(track + '.mixxx.json').write_text(json.dumps({'version': 1, 'notes': []}))
             self.assertEqual(self.run_source('mixxx', pair), 'No notes')
             self.assertEqual(self.run_source('mixxx', pair, 0), 'COUNT 2')
@@ -174,6 +195,6 @@ class CopyMelodyTest(unittest.TestCase):
                 for count in (2, 4, 8):
                     rows = copy_at(starts[9]+100_000, count).removeprefix('OK ').split('|')
                     for row in rows:
-                        self.assertEqual(row.replace(' - ', ' ').split(), [row.split()[0], '0'] * 8)
+                        self.assertEqual(row.replace(' - ', ' ').split(), [row.split()[0]] + ['0'] * 15)
                     self.assertEqual([row.split()[0] for row in rows],
                                      'C#1 D1 D#1 E1 F1 F#1 G1 G#1'.split()[-count:])

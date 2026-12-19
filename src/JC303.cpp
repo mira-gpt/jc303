@@ -750,9 +750,13 @@ JC303::JC303()
             return;
         const auto stem = "instance-" + instance;
         patternInbox = directory.getChildFile (stem + ".current");
-        takeLocalRequest (patternInbox, startupPatternRequest, controlGroup);
+        // The standalone state restores the bank. Only process new inbox commands.
+        takeLocalRequest (patternInbox, lastPatternRequest, controlGroup);
         for (int row = 1; row <= PatternText303::rowCount; ++row)
+        {
             rowInboxes[row - 1] = directory.getChildFile (stem + ".row-" + juce::String (row));
+            takeLocalRequest (rowInboxes[row - 1], lastRowRequests[row - 1], controlGroup);
+        }
         if (number == 1)
         {
             playInbox = directory.getChildFile (stem + ".play");
@@ -943,7 +947,7 @@ void JC303::pollTimelineInbox()
             break;
         if (count < 2 || count > static_cast<ssize_t> (sizeof bytes))
             continue;
-        if (count == 2 && (bytes[0] == 'p' || bytes[0] == 'e') && bytes[1] == '?')
+        if (count == 2 && (bytes[0] == 'p' || bytes[0] == 'e' || bytes[0] == 's') && bytes[1] == '?')
         {
             if (peerSize > sizeof peer || peer.sun_family != AF_UNIX || peer.sun_path[0] != '/'
                 || peer.sun_path[sizeof peer.sun_path - 1] != '\0')
@@ -961,7 +965,13 @@ void JC303::pollTimelineInbox()
                                   : mode.st_uid == ::geteuid() && (mode.st_mode & 077) == 0))
                 continue;
 
-            if (bytes[0] == 'p')
+            if (bytes[0] == 's')
+            {
+                const char state = _sequencer.isRunning() ? '1' : '0';
+                ::sendto (timelineSocket, &state, 1, MSG_DONTWAIT | MSG_NOSIGNAL,
+                          reinterpret_cast<const struct sockaddr*> (&peer), peerSize);
+            }
+            else if (bytes[0] == 'p')
             {
                 const auto reply = encodeLivePattern (_sequencer);
                 ::sendto (timelineSocket, reply.data(), reply.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
@@ -1067,9 +1077,8 @@ void JC303::timerCallback (int timerId)
     if (! djControlDirectory (patternInbox.getParentDirectory(), controlGroup))
         return;
     const auto pattern = takeLocalRequest (patternInbox, lastPatternRequest, controlGroup);
-    const bool restoring = lastPatternRequest == startupPatternRequest;
-    bool changed = pattern.isNotEmpty() && _sequencer.loadTextPattern (pattern.toStdString(), restoring);
-    const bool resetLength = changed && ! restoring;
+    bool changed = pattern.isNotEmpty() && _sequencer.loadTextPattern (pattern.toStdString());
+    const bool resetLength = changed;
     for (int row = 1; row <= PatternText303::rowCount; ++row)
     {
         const auto text = takeLocalRequest (rowInboxes[row - 1], lastRowRequests[row - 1], controlGroup);
@@ -2059,6 +2068,30 @@ void JC303::render303(juce::AudioBuffer<float>& buffer, int beginSample, int end
     }
 }
 
+JC303::HeadphoneFeed::HeadphoneFeed (int capacity, double rate)
+    : preview (1, capacity), samples (1, capacity), fifo (capacity), sampleRate (rate)
+{
+    synth.setSampleRate (rate);
+    cue.prepare (rate, 960.0);
+    cue.onNoteEvent = [this] (const Acid303Event& ev)
+    {
+        renderUntil (ev.sampleOffset);
+        synth.noteOn (ev.note, ev.type == Acid303EventType::NoteOn ? ev.velocity : 0,
+                      0, ev.mute, ev.hammer, ev.reverse, ev.gateSamples);
+    };
+}
+
+void JC303::HeadphoneFeed::renderUntil (int end)
+{
+    double block[Open303::maxBlockSize];
+    while (cursor < end)
+    {
+        const int n = juce::jmin (end - cursor, Open303::maxBlockSize);
+        synth.renderBlock (block, n);
+        for (int i = 0; i < n; ++i) preview.setSample (0, cursor++, (float) block[i]);
+    }
+}
+
 void JC303::renderMidi (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     const int numSamples = buffer.getNumSamples();
@@ -2171,13 +2204,37 @@ void JC303::renderMidi (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi
             }
 
     hostDisplayBpm.store (static_cast<float> (hostBpm), std::memory_order_relaxed);
+    auto* feed = headphoneFeed;
+    if (feed)
+    {
+        const int slot = _sequencer.isRunning() && numSamples <= feed->preview.getNumSamples()
+                       ? cueSlot.load() : -1;
+        if (slot != feed->slot)
+        {
+            feed->cue.resetPreview();
+            feed->synth.allNotesOff();
+            feed->slot = slot;
+        }
+        feed->cursor = 0;
+        if (slot >= 0)
+        {
+            auto& synth = feed->synth;
+            synth.setWaveform (patternWaveform());
+            synth.setTuning (440.0 * std::pow (2.0, tuningCents (*tuning) / 1200.0));
+            synth.setCutoff (linToExp (*cutoffFreq, 0.0, 1.0, Open303::CUTOFF_KNOB_MIN, Open303::CUTOFF_KNOB_MAX));
+            synth.setResonance (100.0 * *resonance);
+            synth.setEnvMod (100.0 * *envelopMod);
+            synth.setDecay (linToExp (*decay, 0.0, 1.0, decayMin, decayMax));
+            synth.setAccent (100.0 * *accent);
+        }
+    }
     _sequencer.processBlock (midiMessages,
                              numSamples,
                              hostIsPlaying,
                              ppqAtStart,
                              hostBpm,
                              hostLoopWrap,
-                             hostPpqValid);
+                             hostPpqValid, feed ? &feed->cue : nullptr, feed ? feed->slot : -1);
     if (! _sequencer.isRunning())
         setPatternVoice ({});
 
@@ -2406,7 +2463,10 @@ void JC303::processBlock (juce::AudioBuffer<float>& buffer,
     for (const auto meta : midiMessages)
     {
         if (meta.numBytes != 1)
+        {
+            midiInputStatus.receiveMarker (meta.data, meta.numBytes);
             continue;
+        }
         const auto byte = meta.data[0];
         if (byte != MidiInputStatus303::clockByte && byte != MidiInputStatus303::startByte
             && byte != MidiInputStatus303::stopByte)
@@ -2455,12 +2515,25 @@ void JC303::processBlock (juce::AudioBuffer<float>& buffer,
     {
         if (feed->sampleRate == getSampleRate())
         {
-            const auto write = feed->fifo.write (numSamples);
-            feed->samples.copyFrom (0, write.startIndex1, buffer, 0, 0, write.blockSize1);
-            feed->samples.copyFrom (0, write.startIndex2, buffer, 0, write.blockSize1, write.blockSize2);
+            const auto* source = phonesExclusive ? &buffer : nullptr;
+            if (feed->slot >= 0)
+            {
+                feed->renderUntil (numSamples);
+                feed->preview.applyGain (0, numSamples, masterGain.getCurrentValue());
+                source = &feed->preview;
+            }
+            if (source)
+            {
+                const auto write = feed->fifo.write (numSamples);
+                feed->samples.copyFrom (0, write.startIndex1, *source, 0, 0, write.blockSize1);
+                feed->samples.copyFrom (0, write.startIndex2, *source, 0, write.blockSize1, write.blockSize2);
+            }
         }
-        buffer.clear();
-        return;
+        if (phonesExclusive)
+        {
+            buffer.clear();
+            return;
+        }
     }
 
     // copy mono channel to stereo
@@ -2633,6 +2706,16 @@ void JC303::setStateInformation (const void* data, int sizeInBytes)
         {
             auto newState = juce::ValueTree::fromXml (*xmlState);
             stripSerialisedChildren (newState);
+            if (wrapperType == wrapperType_Standalone)
+            {
+                // Button presses are not persistent sequencer settings.
+                for (auto child : newState)
+                {
+                    const auto id = child.getProperty ("id").toString();
+                    if (id == "seqGenerate" || id == "seqClear" || id == "seqPlayState")
+                        child.setProperty ("value", 0.0f, nullptr);
+                }
+            }
             parameters.replaceState (newState);
 
             // ── Restore sequencer sync state ──────────────────────────────────

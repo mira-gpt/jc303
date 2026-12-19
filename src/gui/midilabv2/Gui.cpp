@@ -17,6 +17,7 @@ struct JC303Editor::Phones
     SDL_AudioDeviceID device = 0;
     std::atomic<bool> busy { false };
     bool opening = false;
+    bool exclusive = false;
     juce::uint32 started = 0;
     bool ready = SDL_InitSubSystem (SDL_INIT_AUDIO) == 0;
     std::unique_ptr<JC303::HeadphoneFeed> feed;
@@ -69,20 +70,32 @@ void JC303Editor::choosePhones()
             output.name = names[id - 1];
             output.config.replaceWithText (output.name);
             editor->phonesButton.setTooltip ("Headphones: " + output.name);
+            if (editor->previewPhones.getToggleState()) editor->togglePhones (true);
         });
 }
 
-void JC303Editor::togglePhones()
+void JC303Editor::togglePhones (bool previewChange)
 {
     if (phones->busy || phones->opening) return;
+    const bool exclusive = previewChange ? phonesButton.getToggleState() : ! phonesButton.getToggleState();
+    const bool preview = previewPhones.getToggleState();
+    phones->exclusive = exclusive;
     if (phones->device != 0)
     {
+        if (exclusive || preview)
+        {
+            processorRef.routeHeadphones (phones->feed.get(), exclusive);
+            phonesButton.setToggleState (exclusive, juce::dontSendNotification);
+            melodyStatus.setText (exclusive ? "Headphones only" : "Preview ready", juce::dontSendNotification);
+            return;
+        }
         processorRef.routeHeadphones (nullptr);
         phonesButton.setToggleState (false, juce::dontSendNotification);
         melodyStatus.setText ("Main output", juce::dontSendNotification);
         closePhones();
         return;
     }
+    if (! exclusive && ! preview) return;
     if (phones->name.isEmpty()) return choosePhones();
     const auto rate = processorRef.getSampleRate();
     if (rate <= 0 || !phones->ready) return;
@@ -92,6 +105,7 @@ void JC303Editor::togglePhones()
     phones->feed->fifo.finishedWrite (block);
     phones->started = juce::Time::getMillisecondCounter();
     phones->opening = true;
+    previewPhones.setEnabled (false);
     phones->busy = true;
     phonesButton.setEnabled (false);
     phonesMenu.setEnabled (false);
@@ -113,6 +127,7 @@ void JC303Editor::togglePhones()
 
 void JC303Editor::closePhones()
 {
+    previewPhones.setEnabled (false);
     phones->busy = true;
     phonesButton.setEnabled (false);
     std::thread ([output = phones]
@@ -144,12 +159,13 @@ void JC303Editor::updatePhones()
         }
         else
         {
-            processorRef.routeHeadphones (phones->feed.get());
-            phonesButton.setToggleState (true, juce::dontSendNotification);
-            melodyStatus.setText ("Headphones only", juce::dontSendNotification);
+            processorRef.routeHeadphones (phones->feed.get(), phones->exclusive);
+            phonesButton.setToggleState (phones->exclusive, juce::dontSendNotification);
+            melodyStatus.setText (phones->exclusive ? "Headphones only" : "Preview ready", juce::dontSendNotification);
         }
     }
     phonesButton.setEnabled (true);
+    previewPhones.setEnabled (true);
     phonesMenu.setEnabled (phones->device == 0);
     if (phones->device == 0)
         phones->feed.reset();
@@ -362,6 +378,21 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
     {
         auto& button = patternSlots[slot];
         button.setButtonText (juce::String (slot + 1));
+        button.setTooltip ("Click to edit. Hold right mouse button to play this pattern in sync.");
+        button.onHold = [this, slot] (bool held)
+        {
+            auto& seq = processorRef.getSequencer();
+            if (! held)
+            {
+                processorRef.previewPattern (-1);
+                seq.holdPattern (-1);
+            }
+            else if (seq.isRunning())
+            {
+                if (previewPhones.getToggleState()) processorRef.previewPattern (slot);
+                else seq.holdPattern (slot);
+            }
+        };
         button.setWantsKeyboardFocus (false);
         addAndMakeVisible (button);
         button.onClick = [this, slot]
@@ -374,6 +405,21 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
     followSlot.setToggleState (true, juce::dontSendNotification);
     followSlot.setWantsKeyboardFocus (false);
     addAndMakeVisible (followSlot);
+    const auto setupTranspose = [this] (ModifierButton& button, int direction)
+    {
+        button.setWantsKeyboardFocus (false);
+        button.setTriggeredOnMouseDown (true);
+        button.setTooltip ("Transpose displayed pattern: click = semitone, right-click = octave. Shift = all patterns.");
+        button.onPress = [this, direction] (juce::ModifierKeys mods)
+        {
+            const int delta = direction * (mods.isRightButtonDown() ? 12 : 1);
+            if (processorRef.getSequencer().transposePatternSlot (visibleSlot, delta, mods.isShiftDown()))
+                processorRef.updateHostDisplay (juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true));
+        };
+        addAndMakeVisible (button);
+    };
+    setupTranspose (transposeUp, 1);
+    setupTranspose (transposeDown, -1);
     loopLabel.setText ("LoopLen", juce::dontSendNotification);
     loopLabel.setColour (juce::Label::textColourId, juce::Colours::black);
     addAndMakeVisible (loopLabel);
@@ -392,6 +438,13 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
         }
     };
     addAndMakeVisible (loopLength);
+    const auto highlightActive = [] (juce::TextButton& button)
+    {
+        button.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff60efac));
+        button.setColour (juce::TextButton::textColourOnId, juce::Colour (0xff081b16));
+    };
+    highlightActive (numberedSync);
+    highlightActive (phonesButton);
     numberedSync.setClickingTogglesState (true);
     numberedSync.setWantsKeyboardFocus (false);
     numberedSync.setTooltip ("Follow Mixxx's numbered MIDI beats. "
@@ -413,6 +466,9 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
         addAndMakeVisible (quickClock);
        #ifdef JC303_HEADPHONES
         phones = std::make_shared<Phones>();
+        previewPhones.setWantsKeyboardFocus (false);
+        previewPhones.onClick = [this] { togglePhones (true); };
+        addAndMakeVisible (previewPhones);
         phonesButton.setWantsKeyboardFocus (false);
         phonesMenu.setWantsKeyboardFocus (false);
         phonesButton.setTooltip ("Headphones: " + phones->name);
@@ -436,29 +492,37 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
                     });
         };
        #if JUCE_LINUX
-        importHeight = 34;
+        importHeight = 68;
+        mixxxPart.addItem ("Melody", 1);
+        mixxxPart.addItem ("Bass", 2);
+        mixxxPart.addItem ("High", 3);
+        mixxxPart.setSelectedId (1, juce::dontSendNotification);
+        mixxxPart.setTooltip ("D1-D4: select the Mixxx part to import.");
+        importGlide.setTooltip ("Mixxx and Furnace: slide between consecutive identical pitches.");
+        importAccent.setTooltip ("Accent note attacks about 3 dB above the imported median level.");
+        importNext.setToggleState (true, juce::dontSendNotification);
+        importNext.setTooltip ("Copy from the next MIDI 1, or next LoopLen boundary without numbered MIDI. Off: last completed bars.");
+        for (auto* toggle : { &importNext, &importGlide, &importAccent })
+        {
+            toggle->setWantsKeyboardFocus (false);
+            addAndMakeVisible (toggle);
+        }
+        addAndMakeVisible (mixxxPart);
         for (int i = 0; i < 4; ++i)
         {
             auto& button = fromMixxx[i];
+            highlightActive (button);
             button.setButtonText ("D" + juce::String (i + 1));
-            button.setTooltip ("Copy completed bars from Mixxx deck " + juce::String (i + 1)
-                               + " into slots 1 through loop length. Ctrl+Z to undo.");
-            button.onClick = [this, i] { requestMelody (true, juce::String (i + 1)); };
+            button.setTooltip ("Copy bars from Mixxx deck " + juce::String (i + 1)
+                               + " on step 1. Right-click to lock/unlock repeated imports.");
+            button.onPress = [this, i] (juce::ModifierKeys mods) { chooseImport (i + 1, mods.isRightButtonDown()); };
             button.setWantsKeyboardFocus (false);
             addAndMakeVisible (button);
         }
-        fromFurnace.setTooltip ("Merge checked channels into slots 1 through LoopLen. Lowest channel wins ties. Ctrl+Z to undo.");
+        highlightActive (fromFurnace);
+        fromFurnace.setTooltip ("Merge checked channels on step 1. Right-click to lock/unlock repeated imports.");
         fromFurnace.setWantsKeyboardFocus (false);
-        fromFurnace.onClick = [this]
-        {
-            juce::StringArray selected;
-            for (auto* channel : channels)
-                if (channel->getToggleState()) selected.add (channel->getButtonText());
-            if (selected.isEmpty())
-                melodyStatus.setText ("Select a channel", juce::dontSendNotification);
-            else
-                requestMelody (false, selected.joinIntoString (","));
-        };
+        fromFurnace.onPress = [this] (juce::ModifierKeys mods) { chooseImport (0, mods.isRightButtonDown()); };
         allChannels.setWantsKeyboardFocus (false);
         allChannels.setTooltip ("Select or clear all Furnace channels");
         allChannels.onClick = [this]
@@ -731,6 +795,9 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
 
 JC303Editor::~JC303Editor()
 {
+    if (lockedSource >= 0) processorRef.getSequencer().cancelImport();
+    processorRef.previewPattern (-1);
+    processorRef.getSequencer().holdPattern (-1);
     stopTimer();
     if (phones) processorRef.routeHeadphones (nullptr);
     // Deleting the menu page is what unregisters its parameter listeners. Leaked, it kept
@@ -787,23 +854,74 @@ void JC303Editor::setChannelCount (int count)
     channelStrip.setSize (x, 24);
 }
 
+void JC303Editor::chooseImport (int source, bool right)
+{
+    auto& seq = processorRef.getSequencer();
+    if (! right && waitingForOne && source == importSource && seq.applyImportNow())
+    {
+        waitingForOne = false;
+        processorRef.updateHostDisplay (juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true));
+        melodyStatus.setText (lockedSource >= 0 ? "Locked" : "Imported", juce::dontSendNotification);
+        return;
+    }
+    ++melodyGeneration;
+    readingMelody = waitingForOne = false;
+    seq.cancelImport();
+    if (right)
+    {
+        lockedSource = lockedSource == source ? -1 : source;
+        lastWindow = seq.importWindow();
+        for (int i = 0; i < 4; ++i)
+        {
+            fromMixxx[i].setToggleState (lockedSource == i + 1, juce::dontSendNotification);
+            fromMixxx[i].setButtonText ("D" + juce::String (i + 1) + (lockedSource == i + 1 ? " LOCKED" : ""));
+        }
+        fromFurnace.setToggleState (lockedSource == 0, juce::dontSendNotification);
+        fromFurnace.setButtonText (lockedSource == 0 ? "Copy Furnace LOCKED" : "Copy Furnace");
+        if (lockedSource < 0)
+        {
+            melodyStatus.setText ("Unlocked", juce::dontSendNotification);
+            return;
+        }
+    }
+    fetchImport (source);
+}
+
+void JC303Editor::fetchImport (int source)
+{
+    importSource = source;
+    if (source > 0) return requestMelody (true, juce::String (source));
+    juce::StringArray selected;
+    for (auto* channel : channels)
+        if (channel->getToggleState()) selected.add (channel->getButtonText());
+    if (selected.isEmpty())
+        melodyStatus.setText ("Select a channel", juce::dontSendNotification);
+    else
+        requestMelody (false, selected.joinIntoString (","));
+}
+
 void JC303Editor::requestMelody (bool mixxx, juce::String source)
 {
     const int slots = source == "0" ? 0
         : (processorRef.getSequencer().getTrackLength() + PatternText303::stepsPerRow - 1) / PatternText303::stepsPerRow;
     if (slots)
     {
-        for (auto& deck : fromMixxx) deck.setEnabled (false);
-        fromFurnace.setEnabled (false);
+        readingMelody = true;
         melodyStatus.setText ("Reading...", juce::dontSendNotification);
     }
     const juce::Component::SafePointer<JC303Editor> editor (this);
-    if (! juce::Thread::launch ([editor, mixxx, slots, source]
+    const auto part = static_cast<MelodyImport::Part> (mixxxPart.getSelectedId());
+    const bool glide = importGlide.getToggleState();
+    const bool accent = mixxx && importAccent.getToggleState();
+    const double ahead = mixxx && importNext.getToggleState() ? processorRef.beatsUntilOne() : -1;
+    const int cycle = processorRef.getMidiInputLights().cycle;
+    const auto generation = melodyGeneration;
+    if (! juce::Thread::launch ([editor, mixxx, slots, source, part, glide, accent, ahead, cycle, generation]
     {
-        const auto result = MelodyImport::read (mixxx, source, slots);
-        juce::MessageManager::callAsync ([editor, slots, result]
+        const auto result = MelodyImport::read (mixxx, source, slots, part, glide, accent, ahead, cycle);
+        juce::MessageManager::callAsync ([editor, slots, result, generation]
         {
-            if (editor != nullptr)
+            if (editor != nullptr && (! slots || editor->melodyGeneration == generation))
                 editor->finishMelody (slots, result);
         });
     }))
@@ -817,14 +935,15 @@ void JC303Editor::finishMelody (int slots, const juce::String& result)
         if (result.startsWith ("COUNT ")) setChannelCount (result.substring (6).getIntValue());
         return;
     }
-    for (auto& deck : fromMixxx) deck.setEnabled (true);
-    fromFurnace.setEnabled (true);
+    readingMelody = false;
     auto label = result.isEmpty() || result.startsWith ("OK ") ? juce::String ("Read failed") : result;
     if (slots > 0 && result.startsWith ("OK ") &&
-        processorRef.getSequencer().loadTextRows (1, result.substring (3).toStdString(), slots))
+        processorRef.getSequencer().loadTextRows (1, result.substring (3).toStdString(), slots, true))
     {
-        processorRef.updateHostDisplay (juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true));
-        label = slots == 1 ? juce::String ("To slot 1") : "Slots 1-" + juce::String (slots);
+        waitingForOne = processorRef.getSequencer().importPending();
+        if (! waitingForOne)
+            processorRef.updateHostDisplay (juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true));
+        label = waitingForOne ? "Queued for 1" : lockedSource >= 0 ? "Locked" : "Imported";
     }
     melodyStatus.setText (label, juce::dontSendNotification);
 }
@@ -958,13 +1077,18 @@ void JC303Editor::paint (juce::Graphics& g)
     g.setColour (juce::Colour (0xff222226));
     g.fillRect (status);
     g.fillRect (0, panelHeight, getWidth(), importHeight);
+    if (importHeight > 0)
+    {
+        g.setColour (juce::Colour (0xff303039));
+        g.fillRect (0, panelHeight, getWidth(), importHeight / 2);
+    }
     g.setColour (juce::Colour (0xff66666a));
     g.drawHorizontalLine (status.getY(), 0.0f, static_cast<float> (status.getWidth()));
 
     auto items = status.reduced (12, 0);
     g.setFont (12.0f);
     g.setColour (juce::Colour (0xffdedee0));
-    g.drawText ("MIDI IN", items.removeFromLeft (68), juce::Justification::centredLeft);
+    g.drawText ("MIDI IN", items.removeFromLeft (52), juce::Justification::centredLeft);
     const auto indicator = [&] (const char* title, int width, bool on, juce::Colour active)
     {
         auto item = items.removeFromLeft (width);
@@ -974,12 +1098,17 @@ void JC303Editor::paint (juce::Graphics& g)
         g.setColour (on ? juce::Colour (0xfff4f4f5) : juce::Colour (0xffadadb2));
         g.drawText (title, item, juce::Justification::centredLeft);
     };
-    indicator ("Clock", 76, midiLights.clock, juce::Colour (0xff73e197));
-    indicator ("Start", 76, midiLights.start, juce::Colour (0xffffad55));
-    indicator ("Downbeat", 98, midiLights.downbeat, juce::Colour (0xff78d3ff));
+    indicator ("Clock", 60, midiLights.clock, juce::Colour (0xff73e197));
+    indicator ("Start", 58, midiLights.start, juce::Colour (0xffffad55));
+    indicator ("Downbeat", 86, midiLights.downbeat, juce::Colour (0xff78d3ff));
     g.setColour (juce::Colour (0xff78d3ff));
-    tempoBounds = items.removeFromLeft (100);
+    tempoBounds = items.removeFromLeft (86);
     g.drawText (tempoLabel, tempoBounds, juce::Justification::centredLeft);
+    const juce::String beat = midiLights.beat
+        ? "Beat " + juce::String (midiLights.beat) + "/" + juce::String (midiLights.cycle)
+        : "Beat --";
+    if (midiLights.beat == 1) g.setColour (juce::Colour (0xffff6767));
+    g.drawText (beat, items.removeFromLeft (94), juce::Justification::centredLeft);
 }
 
 void JC303Editor::mouseDown (const juce::MouseEvent& event)
@@ -1103,6 +1232,20 @@ void JC303Editor::timerCallback()
     const bool active = importHeight && getTopLevelComponent()->hasKeyboardFocus (true);
     if (active && !wasActive) requestMelody (false, "0");
     wasActive = active;
+    auto& transport = processorRef.getSequencer();
+    if (waitingForOne && ! transport.importPending())
+    {
+        waitingForOne = false;
+        processorRef.updateHostDisplay (juce::AudioProcessorListener::ChangeDetails().withNonParameterStateChanged (true));
+        melodyStatus.setText (lockedSource >= 0 ? "Locked" : "Imported", juce::dontSendNotification);
+    }
+    const auto window = transport.importWindow();
+    if (window != lastWindow)
+    {
+        lastWindow = window;
+        if (lockedSource >= 0 && transport.isRunning() && ! readingMelody && ! waitingForOne)
+            fetchImport (lockedSource);
+    }
    #endif
     const auto lights = processorRef.getMidiInputLights();
     auto& seq = processorRef.getSequencer();
@@ -1119,10 +1262,15 @@ void JC303Editor::timerCallback()
         repaint (getLocalBounds().removeFromBottom (statusHeight));
     }
     numberedSync.setToggleState (syncing, juce::dontSendNotification);
-    const juce::String syncLabel = ! syncing ? "Sync" : seq.isNumberedSyncLocked() ? "Sync: Locked"
+    const bool syncLocked = seq.isNumberedSyncLocked();
+    const juce::String syncLabel = ! syncing ? "Sync" : syncLocked ? "Sync: Locked"
                                                                                  : "Sync: Waiting";
     if (numberedSync.getButtonText() != syncLabel)
+    {
+        numberedSync.setColour (juce::TextButton::buttonOnColourId,
+                                juce::Colour (syncLocked ? 0xff60efac : 0xffffbf54));
         numberedSync.setButtonText (syncLabel);
+    }
     const juce::String clockLabel = mode == AcidSequencer303::SyncMode::Internal ? "Clock: Internal"
                                   : mode == AcidSequencer303::SyncMode::MidiClock ? "Clock: MIDI"
                                                                                 : "Clock: Host";
@@ -1164,7 +1312,8 @@ void JC303Editor::timerCallback()
     {
         auto& button = patternSlots[slot];
         button.setToggleState (selectedStep / stepsPerSlot == slot, juce::dontSendNotification);
-        button.setColour (juce::TextButton::textColourOffId, slot < count ? juce::Colours::white : juce::Colours::grey);
+        button.setColour (juce::TextButton::textColourOffId, playing && slot == playingSlot
+                           ? juce::Colours::yellow : slot < count ? juce::Colours::white : juce::Colours::grey);
         button.setColour (juce::TextButton::textColourOnId, playing && slot == playingSlot
                            ? juce::Colours::yellow : juce::Colours::white);
     }
@@ -1615,7 +1764,10 @@ seqGenerateButton->setBounds(seqGenerateButtonLocation.first, seqGenerateButtonL
         patternSlots[slot].setBounds (44 + 48 * slot, 410, 42, 23);
     loopLabel.setBounds (438, 410, 69, 23);
     loopLength.setBounds (507, 410, 102, 23);
-    followSlot.setBounds (625, 410, 85, 23);
+    followSlot.setBounds (611, 410, 68, 23);
+    transposeUp.setBounds (680, 410, 24, 23);
+    transposeDown.setBounds (706, 410, 24, 23);
+    previewPhones.setBounds (733, 410, 195, 23);
     auto statusControls = getLocalBounds().removeFromBottom (statusHeight);
     numberedSync.setBounds (statusControls.removeFromRight (110).reduced (5, 2));
     quickClock.setBounds (statusControls.removeFromRight (115).reduced (5, 2));
@@ -1626,12 +1778,17 @@ seqGenerateButton->setBounds(seqGenerateButtonLocation.first, seqGenerateButtonL
     }
     melodyStatus.setBounds (statusControls.removeFromRight (phones ? 150 : 220));
     auto imports = juce::Rectangle<int> (8, panelHeight, getWidth() - 16, importHeight);
-    for (auto& deck : fromMixxx)
-        deck.setBounds (imports.removeFromLeft (43).reduced (2, 4));
-    fromFurnace.setBounds (imports.removeFromRight (122).reduced (2, 4));
-    auto channelArea = imports.reduced (6, 0);
+    auto furnaceRow = imports.removeFromTop (importHeight / 2);
+    fromFurnace.setBounds (furnaceRow.removeFromLeft (168).reduced (2, 4));
+    auto channelArea = furnaceRow.reduced (6, 0);
     allChannels.setBounds (channelArea.removeFromLeft (46).withHeight (24));
     channelView.setBounds (channelArea);
+    for (auto& deck : fromMixxx)
+        deck.setBounds (imports.removeFromLeft (112).reduced (2, 4));
+    mixxxPart.setBounds (imports.removeFromLeft (124).reduced (2, 4));
+    importNext.setBounds (imports.removeFromLeft (73).reduced (1, 4));
+    importGlide.setBounds (imports.removeFromLeft (65).reduced (1, 4));
+    importAccent.setBounds (imports.removeFromLeft (106).reduced (1, 4));
 
     // step toggles, display LEDs(just above each toggle)and per-step accent and slide/tie
     // micro toggles (stacked below each toggle)

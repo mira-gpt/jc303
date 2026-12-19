@@ -1,6 +1,5 @@
 """Read a single local DJ phrase. Only the editor writes the destination slot."""
 import asyncio
-from dataclasses import replace
 import os
 from pathlib import Path
 import re
@@ -53,7 +52,7 @@ def copy(source, number, slots=1):
                     return 'Order changed'
                 order = current
                 for i, note in enumerate(notes[:len(merged) - offset], offset):
-                    if merged[i] is None:
+                    if note is not None and (merged[i] is None or note < merged[i]):
                         merged[i] = note
         phrase = MelodyPhrase(channels[0], 0, '', tuple(merged), False)
     elif source == 'mixxx':
@@ -68,14 +67,6 @@ def copy(source, number, slots=1):
         raise ValueError('Invalid source')
     if not any(n is not None for n in phrase.steps):
         return 'No notes'
-    if source == 'mixxx':
-        held = next(n for n in reversed(phrase.steps) if n is not None)
-        filled = []
-        for index, note in enumerate(phrase.steps):
-            if note is not None:
-                held = note
-            filled.append(held if index % 2 == 0 else None)
-        phrase = replace(phrase, steps=tuple(filled))
     return 'OK ' + '|'.join(phrase.acid_rows())
 
 
